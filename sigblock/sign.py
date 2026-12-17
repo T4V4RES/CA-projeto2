@@ -42,9 +42,12 @@ def build_request(sig_value: bytes, alg="sha256", method=DID_METHOD, nonce=None)
 
 def check_token(tst: cms.ContentInfo, req: tsp.TimeStampReq, ca_pem):
     """Validação do token pelo requerente; levanta TsaRefused se algo não bater."""
-    sd = tst["content"]
-    tst_der = sd["encap_content_info"]["content"].contents
-    info = tsp.TSTInfo.load(tst_der)
+    try:
+        sd = tst["content"]
+        tst_der = sd["encap_content_info"]["content"].contents
+        info = tsp.TSTInfo.load(tst_der); info.native
+    except Exception as e:
+        raise TsaRefused(f"token da TSA ilegível ({str(e) or type(e).__name__})")
     if info["nonce"].native != req["nonce"].native:
         raise TsaRefused("nonce da resposta não corresponde ao pedido")
     a, b = info["message_imprint"], req["message_imprint"]
@@ -69,17 +72,35 @@ def check_token(tst: cms.ContentInfo, req: tsp.TimeStampReq, ca_pem):
 
 
 def post_request(req: tsp.TimeStampReq, tsa_url: str, ca_pem=PKI_DIR / "ca.pem", strict=True) -> cms.ContentInfo:
-    r = requests.post(tsa_url, data=req.dump(), headers={"Content-Type": "application/timestamp-query"},
-                      verify=str(ca_pem), timeout=15)
-    resp = cmsutil.TimeStampResp.load(r.content)
-    if resp["status"]["status"].native not in ("granted", "granted_with_mods"):
+    """Envia o pedido e devolve o token; qualquer falha (rede, TLS, HTTP, resposta ilegível ou recusada,
+    token que não valida) é levantada como TsaRefused."""
+    try:
+        r = requests.post(tsa_url, data=req.dump(), headers={"Content-Type": "application/timestamp-query"},
+                          verify=str(ca_pem), timeout=15)
+    except requests.RequestException as e:
+        raise TsaRefused(f"TSA {tsa_url} inacessível/não autenticada ({type(e).__name__})")
+    if r.status_code != 200:
+        raise TsaRefused(f"TSA {tsa_url} respondeu HTTP {r.status_code}")
+    try:
+        resp = cmsutil.TimeStampResp.load(r.content)
+        status = resp["status"]["status"].native
         motivo = "; ".join(resp["status"]["status_string"].native or [])
-        raise TsaRefused(f"TSA recusou ({resp['status']['status'].native}): {motivo}")
+    except Exception as e:
+        raise TsaRefused(f"resposta da TSA não é um TimeStampResp válido ({str(e) or type(e).__name__})")
+    if status not in ("granted", "granted_with_mods"):
+        raise TsaRefused(f"TSA recusou ({status}): {motivo}")
     tst = resp["time_stamp_token"]
+    if isinstance(tst, core.Void):           # campo opcional ausente
+        raise TsaRefused("resposta da TSA concedida mas sem token")
     if strict:
         check_token(tst, req, ca_pem)
-    elif tst["content"]["encap_content_info"]["content"].parsed["nonce"].native != req["nonce"].native:
-        raise TsaRefused("nonce da resposta não corresponde ao pedido")   # anti-replay, sempre
+    else:
+        try:
+            nonce = tst["content"]["encap_content_info"]["content"].parsed["nonce"].native
+        except Exception as e:
+            raise TsaRefused(f"token da TSA ilegível ({str(e) or type(e).__name__})")
+        if nonce != req["nonce"].native:
+            raise TsaRefused("nonce da resposta não corresponde ao pedido")   # anti-replay, sempre
     return tst
 
 

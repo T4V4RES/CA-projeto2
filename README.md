@@ -29,7 +29,7 @@ que TSA a criou (`tsa`, `tsaCertificateSha256`) e que política se aplica (`veri
 ```
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ./demo.sh                                  # demonstração completa (PKI, serviços, assinar, verificar, ataques, OpenSSL, testes)
-.venv/bin/python -m unittest discover -s tests -v   # 42 testes (~30 s)
+.venv/bin/python -m unittest discover -s tests -v   # 48 testes (~30 s)
 ```
 Manualmente (portos por omissão 8443/8444; variáveis `SIGBLOCK_LEDGER_PORT`, `SIGBLOCK_TSA_PORT`, `SIGBLOCK_LEDGER_DATA`, `SIGBLOCK_PKI`):
 ```
@@ -54,10 +54,11 @@ Só bibliotecas: `asn1crypto`, `cryptography`, `requests` (declaradas no cabeça
 
 ## Estado
 - [x] Fluxo ponta a ponta; ficheiro adulterado → passo 1 falha.
-- [x] 42 testes automáticos (adulterar ledger/DID/imprint/TSA errada, `signingTime` incoerente, evidência servida por outro ledger,
+- [x] 48 testes automáticos (adulterar ledger/DID/imprint/TSA errada, `signingTime` incoerente, evidência servida por outro ledger,
       registo sem mTLS ou com certificado de outra CA, método DID inválido, extensão crítica/política desconhecidas (no pedido e no token),
       ledger que mente sobre a data de registo ou o id do bloco, timestamps da cadeia que recuam, replay de nonce,
-      TLS não confiável, token de TSA não confiável recusado pelo cliente, ESSCertIDv2, formato do DID, persistência, OpenSSL).
+      TLS não confiável, token de TSA não confiável recusado pelo cliente, ESSCertIDv2, formato do DID, persistência, OpenSSL,
+      respostas malformadas da TSA/ledger e ficheiro da cadeia ilegível reportados como falhas e não como exceções).
 - [x] Ledger persistente, revalidado no arranque; registo autenticado por mTLS e registante gravado no bloco.
 - [x] Token aberto com `openssl ts -reply -text` e verificado com `openssl ts -verify`.
 - [x] Código importado declarado; `demo.sh`.

@@ -6,7 +6,9 @@ evidência incoerente (TSA/data/imprint/série/signingTime), ledger adulterado, 
 TLS não confiável, registo sem mTLS ou com certificado de cliente de outra CA, evidência servida por outro
 ledger, método DID inválido, extensão crítica/política desconhecidas (no pedido e no token), replay de nonce,
 TSA fora da CA (cliente recusa; verificador só avisa), ESSCertIDv2, formato do DID, persistência do ledger,
-ledger que mente sobre a data de registo ou o identificador do bloco e timestamps da cadeia que recuam.
+ledger que mente sobre a data de registo ou o identificador do bloco, timestamps da cadeia que recuam e
+respostas malformadas (TSA em baixo/HTTP/DER inválido, ledger com JSON/campos inválidos, ficheiro da cadeia
+ilegível) tratadas como falhas e não como exceções.
 
 Código importado: unittest/tempfile/subprocess (standard), asn1crypto, requests (via sigblock).
 Correr:  .venv/bin/python -m unittest discover -s tests -v
@@ -16,11 +18,13 @@ import datetime as dt
 import hashlib
 import json
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "sigblock"))
@@ -78,6 +82,31 @@ def run(data, p7s, ledger, **kw):
 def client():
     """Certificado de cliente TLS da TSA (mTLS no POST /did)."""
     return str(GOOD / "tsa-client.pem"), str(GOOD / "tsa-client.key")
+
+
+class FixedReply(BaseHTTPRequestHandler):
+    """Responde a qualquer GET/POST com o (código HTTP, corpo) em server.reply."""
+    def _reply(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        code, body = self.server.reply
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers(); self.wfile.write(body)
+
+    do_GET = do_POST = _reply
+
+    def log_message(self, *a):
+        pass
+
+
+def fake_server(port, code=200, body=b""):
+    """Servidor HTTPS (certificado do ledger, da CA boa) que dá sempre a mesma resposta; muda-se com .reply."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(GOOD / "ledger.pem", GOOD / "ledger.key")
+    srv = ThreadingHTTPServer(("127.0.0.1", port), FixedReply)
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    srv.reply = (code, body)
+    return serve(srv), f"https://localhost:{port}"
 
 
 OID_UNKNOWN = "1.3.6.1.4.1.99999.2.9"   # extensão que nem o cliente nem o verificador conhecem
@@ -285,6 +314,42 @@ class LedgerAttacks(unittest.TestCase):
         self.assertEqual(rep.state(8), "FALHA", rep.items)
         self.assertFalse(rep.valid)
 
+    def test_malformed_ledger_reply_fails_step6(self):
+        p7s = sign.sign_bytes(DATA, TURL, pki_dir=GOOD)
+        b = LED.chain[-1]
+        rec = {"document": b["document"], "registrationDate": b["timestamp"], "registrant": b["registrant"],
+               "blockIndex": b["index"], "blockHash": b["hash"]}
+        doc = lambda **kw: dict(rec, document=dict(b["document"], **kw))   # noqa: E731
+        srv, furl = fake_server(BASE + 70)
+        for name, body in {
+            "não JSON": b"lixo",
+            "lista": b"[]",
+            "documento não objeto": json.dumps(dict(rec, document="x")).encode(),
+            "sem registrationDate": json.dumps({k: v for k, v in rec.items() if k != "registrationDate"}).encode(),
+            "registrationDate inválida": json.dumps(dict(rec, registrationDate="ontem")).encode(),
+            "registrant não objeto": json.dumps(dict(rec, registrant="x")).encode(),
+            "política não objeto": json.dumps(doc(verificationPolicy="x")).encode(),
+            "atraso não numérico": json.dumps(doc(verificationPolicy={"maxRegistrationDelaySeconds": "120"})).encode(),
+            "service não lista": json.dumps(doc(service=5)).encode(),
+        }.items():
+            with self.subTest(name):
+                srv.reply = (200, body)
+                rep = run(DATA, p7s, furl)
+                self.assertEqual(rep.state(6), "FALHA", rep.items)
+                self.assertIsNone(rep.state(7))               # parou no passo 6
+                self.assertFalse(rep.valid)
+
+    def test_malformed_block_index_fails_step8(self):
+        led, lurl, turl = start_stack(BASE + 72)
+        p7s = sign.sign_bytes(DATA, turl, pki_dir=GOOD)
+        ident = led.chain[-1]["id"]
+        for bad in ("0", None, True, 99, -1):
+            with self.subTest(bad):
+                led.by_id[ident] = dict(led.chain[-1], index=bad)   # só a resposta do GET /did muda
+                rep = run(DATA, p7s, lurl)
+                self.assertEqual(rep.state(8), "FALHA", rep.items)
+                self.assertFalse(rep.valid)
+
     def test_unknown_did_fails_step6(self):
         p7s = sign.sign_bytes(DATA, TURL, pki_dir=GOOD)
         empty = ledger_mod.Ledger()
@@ -368,6 +433,26 @@ class TsaBehaviour(unittest.TestCase):
             sign.post_request(req, TURL, GOOD / "ca.pem")
         self.assertIn("política", str(c.exception))
 
+    def test_signer_reports_unreachable_tsa(self):
+        with self.assertRaises(sign.TsaRefused) as c:
+            sign.sign_bytes(DATA, f"https://localhost:{BASE + 74}/tsr", pki_dir=GOOD)   # nada a escutar
+        self.assertIn("inacessível", str(c.exception))
+
+    def test_signer_reports_http_error(self):
+        with self.assertRaises(sign.TsaRefused) as c:
+            sign.sign_bytes(DATA, f"{LURL}/tsr", pki_dir=GOOD)       # o ledger responde 404
+        self.assertIn("HTTP 404", str(c.exception))
+
+    def test_signer_reports_invalid_reply(self):
+        srv, furl = fake_server(BASE + 76)
+        for body, msg in ((b"lixo", "TimeStampResp válido"),
+                          (cmsutil.TimeStampResp({"status": {"status": "granted"}}).dump(), "sem token")):
+            with self.subTest(msg):
+                srv.reply = (200, body)
+                with self.assertRaises(sign.TsaRefused) as c:
+                    sign.sign_bytes(DATA, f"{furl}/tsr", pki_dir=GOOD)
+                self.assertIn(msg, str(c.exception))
+
     def test_signer_rejects_token_with_unknown_critical_extension(self):
         req = sign.build_request(b"assinatura")
         tok = sign.post_request(req, TURL, GOOD / "ca.pem")            # token verdadeiro, validado
@@ -441,6 +526,20 @@ class Persistence(unittest.TestCase):
         f.write_text("\n".join(lines) + "\n")
         with self.assertRaises(SystemExit):
             ledger_mod.Ledger(f)
+
+    def test_ledger_refuses_unreadable_chain_file(self):
+        f = TMP / "ledger-r" / "chain.jsonl"
+        a = ledger_mod.Ledger(f)
+        a.register({"x": 1})
+        sem_id = dict(a.chain[0]); del sem_id["id"]
+        rehash_from([sem_id], 0)                               # bloco com hash coerente mas sem id
+        for name, content in {"não JSON": b"lixo\n", "não UTF-8": b"\xff\xfe\n",
+                              "bloco sem id": json.dumps(sem_id).encode() + b"\n"}.items():
+            with self.subTest(name):
+                f.write_bytes(content)
+                with self.assertRaises(SystemExit) as c:
+                    ledger_mod.Ledger(f)
+                self.assertIn("ledger corrompido", str(c.exception))
 
     def test_ledger_refuses_chain_with_timestamp_going_back(self):
         f = TMP / "ledger-t" / "chain.jsonl"

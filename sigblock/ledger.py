@@ -77,10 +77,11 @@ class Ledger:
         self.chain: list[dict] = []
         self.by_id: dict[str, dict] = {}
         if self.path and self.path.exists():
-            for line in self.path.read_text().splitlines():
-                if line.strip():
-                    self.chain.append(json.loads(line))
-            if not check_chain(self.chain):
+            try:
+                self.chain = [json.loads(line) for line in self.path.read_text().splitlines() if line.strip()]
+            except ValueError as e:              # JSON inválido ou bytes que não são UTF-8
+                raise SystemExit(f"ledger corrompido: {self.path} não é JSON válido ({e})")
+            if not check_chain(self.chain) or not all(isinstance(b.get("id"), str) for b in self.chain):
                 raise SystemExit(f"ledger corrompido: {self.path} não passa a verificação da cadeia")
             self.by_id = {b["id"]: b for b in self.chain}
 

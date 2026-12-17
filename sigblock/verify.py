@@ -20,7 +20,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID
 import cmsutil
 from common import (DID_METHOD, DID_RESOLVERS, EVIDENCE_TARGET, EVIDENCE_TYPE, KNOWN_TOKEN_EXTENSIONS,
                     OID_EXT_DID_EVIDENCE, PKI_DIR, digest, parse_did)
-from ledger import check_chain
+from ledger import check_chain, parse_time
 
 
 class Report:
@@ -62,6 +62,30 @@ class Stop(Exception):
 
 def _iso(t: dt.datetime) -> str:
     return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _read_evidence(r: requests.Response, tolerance):
+    """Resposta do GET /did -> (registo, documento, registante, política, data de registo, tolerância).
+
+    Confirma a forma da resposta antes de os passos 7-8 a usarem; levanta ValueError/TypeError se não for a
+    esperada (JSON inválido, campos em falta ou com o tipo errado)."""
+    rec = r.json()
+    if not isinstance(rec, dict) or not isinstance(rec.get("document"), dict):
+        raise ValueError("resposta sem DID document")
+    doc = rec["document"]
+    registrant = rec.get("registrant") or {}
+    policy = doc.get("verificationPolicy") or {}
+    if not isinstance(registrant, dict):
+        raise ValueError("registante com formato inválido")
+    if not isinstance(policy, dict):
+        raise ValueError("verificationPolicy com formato inválido")
+    if not isinstance(doc.get("service") or [], list):
+        raise ValueError("service com formato inválido")
+    delay = policy.get("maxRegistrationDelaySeconds", tolerance)
+    if isinstance(delay, bool) or not isinstance(delay, (int, float)):
+        raise ValueError(f"maxRegistrationDelaySeconds não numérico: {delay!r}")
+    reg = parse_time(rec.get("registrationDate"))
+    return rec, doc, registrant, policy, reg, min(tolerance, delay)
 
 
 def verify(data: bytes, p7s: bytes, ledger=None, tolerance=120, pki_dir=PKI_DIR, quiet=False) -> Report:
@@ -164,14 +188,13 @@ def _verify(rep, data, p7s, resolvers, tolerance, pki_dir):
         rep.step(6, False, f"ledger {base} inacessível/não autenticado ({type(e).__name__})"); raise Stop
     if not rep.step(6, status == 200, f"DID document obtido de {base} (HTTP {status})"):
         raise Stop
-    rec = r.json(); doc = rec["document"]
-    registrant = rec.get("registrant") or {}
-    policy = doc.get("verificationPolicy") or {}
+    try:
+        rec, doc, registrant, policy, reg, tol = _read_evidence(r, tolerance)
+    except (ValueError, TypeError) as e:
+        rep.step(6, False, f"resposta do ledger malformada ({e})"); raise Stop
 
     # --- 7. coerência evidência <-> token (TSA, selo, genTime, imprint) e datas
     gen_s = _iso(gen)
-    reg = dt.datetime.strptime(rec["registrationDate"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
-    tol = min(tolerance, policy.get("maxRegistrationDelaySeconds", tolerance))
     endpoints = [s.get("serviceEndpoint") for s in doc.get("service") or [] if isinstance(s, dict)]
     rep.step(7, doc.get("id") == did, "id do documento = DID do token")
     rep.step(7, doc.get("type") == EVIDENCE_TYPE and doc.get("target") == EVIDENCE_TARGET,
@@ -205,11 +228,12 @@ def _verify(rep, data, p7s, resolvers, tolerance, pki_dir):
     rep.step(8, ok, f"cadeia do ledger íntegra ({n} blocos: hashes encadeados e timestamps sem recuos)")
     # O bloco tem de confirmar tudo o que o GET /did devolveu e os passos 6-7 usaram, incluindo a data de
     # registo (a janela do passo 7 assenta nela) e o identificador do DID.
-    blk = chain[rec["blockIndex"]] if ok and 0 <= rec.get("blockIndex", -1) < n else None
-    rep.step(8, blk is not None and blk["hash"] == rec["blockHash"] and blk.get("id") == ident
+    i = rec.get("blockIndex")
+    blk = chain[i] if ok and isinstance(i, int) and not isinstance(i, bool) and 0 <= i < n else None
+    rep.step(8, blk is not None and blk["hash"] == rec.get("blockHash") and blk.get("id") == ident
              and blk["document"] == doc and blk.get("registrant") == rec.get("registrant")
              and blk["timestamp"] == rec["registrationDate"],
-             f"bloco {rec.get('blockIndex')} coincide com a evidência (DID, documento, registante e data de registo)")
+             f"bloco {i} coincide com a evidência (DID, documento, registante e data de registo)")
 
 
 def main():
