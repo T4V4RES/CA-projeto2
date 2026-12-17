@@ -111,6 +111,11 @@ def utf8_extension(extensions, oid: str) -> str | None:
             return core.UTF8String.load(ext["extn_value"].native).native
     return None
 
+def unknown_critical_extensions(extensions, known) -> list[str]:
+    """OIDs das extensões marcadas como críticas que não estão em `known` (têm de levar à recusa)."""
+    return [ext["extn_id"].dotted for ext in (extensions if extensions.native else [])
+            if ext["critical"].native and ext["extn_id"].dotted not in known]
+
 
 # --- Edição ao nível do DER do atributo não assinado -------------------------------------------
 # O asn1crypto reserializa recursivamente (e com custo exponencial na profundidade, ~7 s para alguns

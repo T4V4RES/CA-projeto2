@@ -18,9 +18,9 @@ from cryptography import x509
 from cryptography.x509.oid import ExtendedKeyUsageOID
 
 import cmsutil
-from common import (DID_METHOD, DID_RESOLVERS, EVIDENCE_TARGET, EVIDENCE_TYPE, OID_EXT_DID_EVIDENCE, PKI_DIR,
-                    digest, parse_did)
-from ledger import GENESIS, block_hash
+from common import (DID_METHOD, DID_RESOLVERS, EVIDENCE_TARGET, EVIDENCE_TYPE, KNOWN_TOKEN_EXTENSIONS,
+                    OID_EXT_DID_EVIDENCE, PKI_DIR, digest, parse_did)
+from ledger import check_chain
 
 
 class Report:
@@ -104,6 +104,11 @@ def _verify(rep, data, p7s, resolvers, tolerance, pki_dir):
             tsa_cn = tsa_cert.subject.native["common_name"]
         except Exception as e:
             token_err, gen = f"token de selo temporal ilegível ({e})", None
+        else:
+            # RFC 5280 §4.2: uma extensão crítica que não se sabe interpretar obriga a recusar o token
+            unknown = cmsutil.unknown_critical_extensions(tst["extensions"], KNOWN_TOKEN_EXTENSIONS)
+            if unknown:
+                token_err, gen = f"token com extensão crítica desconhecida: {', '.join(unknown)}", None
 
     # --- 1. assinatura original e certificado do signatário (à data do selo, se houver)
     try:
@@ -145,7 +150,7 @@ def _verify(rep, data, p7s, resolvers, tolerance, pki_dir):
     # --- 5. extrair o DID e resolvê-lo para um ledger
     did = cmsutil.utf8_extension(tst["extensions"], OID_EXT_DID_EVIDENCE)
     try:
-        base, _ = parse_did(did or "", resolvers); ok = did is not None
+        base, ident = parse_did(did or "", resolvers); ok = did is not None
     except ValueError as e:
         ok = False; rep.note(str(e))
     if not rep.step(5, ok, f"DID na extensão do token: {did}"):
@@ -194,14 +199,17 @@ def _verify(rep, data, p7s, resolvers, tolerance, pki_dir):
         chain = requests.get(f"{base}/chain", verify=str(ca_pem), timeout=10).json()
     except Exception as e:
         rep.step(8, False, f"cadeia do ledger indisponível ({type(e).__name__}); passo omitido", fatal=False); return
-    ok, prev = True, GENESIS
-    for i, b in enumerate(chain):
-        ok &= (b.get("index") == i and b.get("prevHash") == prev and b.get("hash") == block_hash(b))
-        prev = b.get("hash")
-    blk = chain[rec["blockIndex"]] if 0 <= rec.get("blockIndex", -1) < len(chain) else None
-    ok &= (blk is not None and blk["hash"] == rec["blockHash"] and blk["document"] == doc
-           and blk.get("registrant") == rec.get("registrant"))
-    rep.step(8, ok, f"cadeia do ledger íntegra ({len(chain)} blocos) e o bloco da evidência coincide com o documento")
+    # encadeamento, hashes e timestamps que nunca recuam (função comum com ledger.py, que a aplica no arranque)
+    ok = check_chain(chain)
+    n = len(chain) if isinstance(chain, list) else 0
+    rep.step(8, ok, f"cadeia do ledger íntegra ({n} blocos: hashes encadeados e timestamps sem recuos)")
+    # O bloco tem de confirmar tudo o que o GET /did devolveu e os passos 6-7 usaram, incluindo a data de
+    # registo (a janela do passo 7 assenta nela) e o identificador do DID.
+    blk = chain[rec["blockIndex"]] if ok and 0 <= rec.get("blockIndex", -1) < n else None
+    rep.step(8, blk is not None and blk["hash"] == rec["blockHash"] and blk.get("id") == ident
+             and blk["document"] == doc and blk.get("registrant") == rec.get("registrant")
+             and blk["timestamp"] == rec["registrationDate"],
+             f"bloco {rec.get('blockIndex')} coincide com a evidência (DID, documento, registante e data de registo)")
 
 
 def main():

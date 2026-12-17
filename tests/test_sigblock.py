@@ -4,14 +4,16 @@ Sobem ledger(s) e TSA(s) HTTPS em portos locais 19xxx dentro do próprio process
 descartável, e exercitam o caminho feliz e os ataques/falhas: ficheiro adulterado, token trocado,
 evidência incoerente (TSA/data/imprint/série/signingTime), ledger adulterado, DID inexistente, ledger com
 TLS não confiável, registo sem mTLS ou com certificado de cliente de outra CA, evidência servida por outro
-ledger, método DID inválido, extensão crítica/política desconhecidas, replay de nonce, TSA fora da CA
-(cliente recusa; verificador só avisa), ESSCertIDv2, formato do DID e persistência do ledger.
+ledger, método DID inválido, extensão crítica/política desconhecidas (no pedido e no token), replay de nonce,
+TSA fora da CA (cliente recusa; verificador só avisa), ESSCertIDv2, formato do DID, persistência do ledger,
+ledger que mente sobre a data de registo ou o identificador do bloco e timestamps da cadeia que recuam.
 
 Código importado: unittest/tempfile/subprocess (standard), asn1crypto, requests (via sigblock).
 Correr:  .venv/bin/python -m unittest discover -s tests -v
 """
 import copy
 import datetime as dt
+import hashlib
 import json
 import shutil
 import subprocess
@@ -23,7 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "sigblock"))
 
-from asn1crypto import cms  # noqa: E402
+from asn1crypto import cms, core, tsp  # noqa: E402
 
 import cmsutil  # noqa: E402
 import common  # noqa: E402
@@ -78,6 +80,42 @@ def client():
     return str(GOOD / "tsa-client.pem"), str(GOOD / "tsa-client.key")
 
 
+OID_UNKNOWN = "1.3.6.1.4.1.99999.2.9"   # extensão que nem o cliente nem o verificador conhecem
+
+
+def token_of(p7s):
+    return cms.ContentInfo.load(p7s)["content"]["signer_infos"][0]["unsigned_attrs"][0]["values"][0]
+
+
+def with_extension(token, critical):
+    """Token com o mesmo TSTInfo mais a extensão OID_UNKNOWN, reassinado com a chave da TSA verdadeira
+    (simula uma TSA legítima que passou a emitir uma extensão que o cliente/verificador não conhece)."""
+    info = tsp.TSTInfo.load(token["content"]["encap_content_info"]["content"].contents)
+    exts = [{"extn_id": e["extn_id"].dotted, "critical": e["critical"].native, "extn_value": e["extn_value"].native}
+            for e in info["extensions"]]
+    info["extensions"] = exts + [{"extn_id": OID_UNKNOWN, "critical": critical,
+                                  "extn_value": core.UTF8String("?").dump()}]
+    der = info.dump(force=True)
+    cert = cmsutil.load_cert(GOOD / "tsa.pem")
+    si = cmsutil.signer_info(cert, cmsutil.load_key(GOOD / "tsa.key"), "tst_info", hashlib.sha256(der).digest())
+    sd = cms.SignedData({"version": "v3", "digest_algorithms": [{"algorithm": "sha256"}],
+                         "encap_content_info": {"content_type": "tst_info", "content": core.ParsableOctetString(der)},
+                         "certificates": [cert], "signer_infos": [si]})
+    return cms.ContentInfo({"content_type": "signed_data", "content": sd})
+
+
+def rehash_from(chain, i):
+    """Recalcula prevHash/hash a partir do bloco i (quem tem os dados em bruto pode refazer a cadeia)."""
+    for j in range(i, len(chain)):
+        chain[j]["prevHash"] = chain[j - 1]["hash"] if j else ledger_mod.GENESIS
+        chain[j]["hash"] = ledger_mod.block_hash(chain[j])
+
+
+def shift(timestamp, seconds):
+    t = ledger_mod.parse_time(timestamp) + dt.timedelta(seconds=seconds)
+    return t.strftime(ledger_mod.TIME_FORMAT)
+
+
 class Honest(unittest.TestCase):
     def test_valid_signature_passes_all_steps(self):
         p7s = sign.sign_bytes(DATA, TURL, pki_dir=GOOD)
@@ -110,6 +148,22 @@ class Honest(unittest.TestCase):
         rep = run(DATA, swapped, LURL)
         self.assertEqual(rep.state(3), "FALHA")
         self.assertFalse(rep.valid)
+
+    def test_unknown_critical_extension_in_token_fails_step2(self):
+        p7s = sign.sign_bytes(DATA, TURL, pki_dir=GOOD)
+        forged = cmsutil.set_unsigned_attrs(p7s, cmsutil.timestamp_attribute_der(
+            with_extension(token_of(p7s), critical=True).dump()))
+        rep = run(DATA, forged, LURL)
+        self.assertEqual(rep.state(2), "FALHA", rep.items)
+        self.assertIsNone(rep.state(5))                       # parou: o DID nem chega a ser lido
+        self.assertFalse(rep.valid)
+
+    def test_unknown_non_critical_extension_in_token_is_ignored(self):
+        p7s = sign.sign_bytes(DATA, TURL, pki_dir=GOOD)
+        forged = cmsutil.set_unsigned_attrs(p7s, cmsutil.timestamp_attribute_der(
+            with_extension(token_of(p7s), critical=False).dump()))
+        rep = run(DATA, forged, LURL)
+        self.assertTrue(rep.valid, rep.items)
 
     def test_missing_token(self):
         stripped = cmsutil.set_unsigned_attrs(sign.sign_bytes(DATA, TURL, pki_dir=GOOD), None)
@@ -196,6 +250,41 @@ class LedgerAttacks(unittest.TestCase):
         rep = run(DATA, p7s, lurl)
         self.assertFalse(rep.valid)
 
+    def test_ledger_lying_about_registration_date_fails_step8(self):
+        # GET /did devolve uma data de registo falsa mas dentro da janela: o passo 7 aceita-a, só o bloco a desmente
+        led, lurl, turl = start_stack(BASE + 60)
+        p7s = sign.sign_bytes(DATA, turl, pki_dir=GOOD)
+        ident = led.chain[-1]["id"]
+        led.by_id[ident] = copy.deepcopy(led.by_id[ident])
+        led.by_id[ident]["timestamp"] = shift(led.by_id[ident]["timestamp"], 5)
+        rep = run(DATA, p7s, lurl)
+        self.assertEqual(rep.state(7), "OK", rep.items)
+        self.assertEqual(rep.state(8), "FALHA", rep.items)
+        self.assertFalse(rep.valid)
+
+    def test_block_id_differs_from_did_fails_step8(self):
+        # o documento tem o id certo, mas o bloco da cadeia regista outro identificador (cadeia refeita)
+        led, lurl, turl = start_stack(BASE + 62)
+        p7s = sign.sign_bytes(DATA, turl, pki_dir=GOOD)
+        led.chain[-1]["id"] = "f" * 16
+        rehash_from(led.chain, len(led.chain) - 1)
+        rep = run(DATA, p7s, lurl)
+        self.assertEqual(rep.state(7), "OK", rep.items)
+        self.assertEqual(rep.state(8), "FALHA", rep.items)
+        self.assertFalse(rep.valid)
+
+    def test_block_timestamp_going_back_fails_step8(self):
+        # bloco anterior empurrado para o futuro e cadeia toda refeita: hashes certos, datas fora de ordem
+        led, lurl, turl = start_stack(BASE + 64)
+        sign.sign_bytes(b"primeiro", turl, pki_dir=GOOD)
+        p7s = sign.sign_bytes(DATA, turl, pki_dir=GOOD)
+        led.chain[-2]["timestamp"] = shift(led.chain[-2]["timestamp"], 3600)
+        rehash_from(led.chain, len(led.chain) - 2)
+        rep = run(DATA, p7s, lurl)
+        self.assertEqual(rep.state(7), "OK", rep.items)
+        self.assertEqual(rep.state(8), "FALHA", rep.items)
+        self.assertFalse(rep.valid)
+
     def test_unknown_did_fails_step6(self):
         p7s = sign.sign_bytes(DATA, TURL, pki_dir=GOOD)
         empty = ledger_mod.Ledger()
@@ -279,6 +368,14 @@ class TsaBehaviour(unittest.TestCase):
             sign.post_request(req, TURL, GOOD / "ca.pem")
         self.assertIn("política", str(c.exception))
 
+    def test_signer_rejects_token_with_unknown_critical_extension(self):
+        req = sign.build_request(b"assinatura")
+        tok = sign.post_request(req, TURL, GOOD / "ca.pem")            # token verdadeiro, validado
+        sign.check_token(with_extension(tok, critical=False), req, GOOD / "ca.pem")   # não crítica: aceite
+        with self.assertRaises(sign.TsaRefused) as c:
+            sign.check_token(with_extension(tok, critical=True), req, GOOD / "ca.pem")
+        self.assertIn("extensão crítica desconhecida", str(c.exception))
+
     def test_signer_rejects_token_from_untrusted_tsa(self):
         # o cliente valida o token antes de o anexar (RFC 3161 §2.4.2)
         _, _, turl = start_stack(BASE + 44, tsa_pki=ROGUE)
@@ -305,6 +402,22 @@ class Units(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 common.parse_did(bad)
 
+    def test_check_chain_timestamps(self):
+        led = ledger_mod.Ledger()
+        for x in range(3):
+            led.register({"x": x})
+        led.chain[1]["timestamp"] = led.chain[0]["timestamp"]           # igual ao anterior: permitido
+        rehash_from(led.chain, 1)
+        self.assertTrue(ledger_mod.check_chain(led.chain))
+        led.chain[1]["timestamp"] = shift(led.chain[0]["timestamp"], -1)  # recua: recusado
+        rehash_from(led.chain, 1)
+        self.assertFalse(ledger_mod.check_chain(led.chain))
+        led.chain[1]["timestamp"] = "ontem"                               # formato inválido: recusado
+        rehash_from(led.chain, 1)
+        self.assertFalse(ledger_mod.check_chain(led.chain))
+        for bad in ({"a": 1}, "lixo", [1, 2], None):
+            self.assertFalse(ledger_mod.check_chain(bad), bad)
+
     def test_ess_cert_id_binds_certificate(self):
         si = cms.ContentInfo.load(sign.sign_bytes(DATA, TURL, pki_dir=GOOD))["content"]["signer_infos"][0]
         cmsutil.verify_signer_info(si, cmsutil.load_cert(GOOD / "signer.pem"), DATA, "data")
@@ -326,6 +439,16 @@ class Persistence(unittest.TestCase):
         rec = json.loads(lines[1]); rec["document"]["x"] = 99
         lines[1] = json.dumps(rec)
         f.write_text("\n".join(lines) + "\n")
+        with self.assertRaises(SystemExit):
+            ledger_mod.Ledger(f)
+
+    def test_ledger_refuses_chain_with_timestamp_going_back(self):
+        f = TMP / "ledger-t" / "chain.jsonl"
+        a = ledger_mod.Ledger(f)
+        a.register({"x": 1}); a.register({"x": 2})
+        a.chain[0]["timestamp"] = shift(a.chain[0]["timestamp"], 3600)
+        rehash_from(a.chain, 0)                               # hashes coerentes, só as datas recuam
+        f.write_text("".join(json.dumps(b, sort_keys=True) + "\n" for b in a.chain))
         with self.assertRaises(SystemExit):
             ledger_mod.Ledger(f)
 

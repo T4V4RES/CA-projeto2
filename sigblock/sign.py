@@ -4,7 +4,7 @@ uso: sign.py FICHEIRO [-o FICHEIRO.p7s] [--tsa URL] [--did-method did:...]
 
 Antes de anexar o token, o cliente confirma (RFC 3161 §2.4.2) que a resposta corresponde ao pedido
 (nonce e message imprint), que a TSA o assinou com um certificado da CA com EKU timeStamping e que
-traz a extensão com um DID do método pedido.
+traz a extensão com um DID do método pedido. Um token com uma extensão crítica desconhecida é recusado.
 
 Código importado (bibliotecas, não copiado): asn1crypto (cms/tsp/core), requests, cryptography
 (X.509; RSA via cmsutil).
@@ -20,7 +20,8 @@ from cryptography import x509
 from cryptography.x509.oid import ExtendedKeyUsageOID
 
 import cmsutil
-from common import DID_METHOD, OID_EXT_DID_EVIDENCE, OID_EXT_DID_METHOD, PKI_DIR, TSA_URL, digest
+from common import (DID_METHOD, KNOWN_TOKEN_EXTENSIONS, OID_EXT_DID_EVIDENCE, OID_EXT_DID_METHOD, PKI_DIR, TSA_URL,
+                    digest)
 
 
 class TsaRefused(RuntimeError):
@@ -50,6 +51,9 @@ def check_token(tst: cms.ContentInfo, req: tsp.TimeStampReq, ca_pem):
     if (a["hash_algorithm"]["algorithm"].native != b["hash_algorithm"]["algorithm"].native
             or a["hashed_message"].native != b["hashed_message"].native):
         raise TsaRefused("message imprint da resposta não corresponde ao pedido")
+    unknown = cmsutil.unknown_critical_extensions(info["extensions"], KNOWN_TOKEN_EXTENSIONS)
+    if unknown:
+        raise TsaRefused(f"token com extensão crítica desconhecida: {', '.join(unknown)}")
     method = cmsutil.utf8_extension(req["extensions"], OID_EXT_DID_METHOD) or DID_METHOD
     did = cmsutil.utf8_extension(info["extensions"], OID_EXT_DID_EVIDENCE)
     if not did or not did.startswith(method + ":"):

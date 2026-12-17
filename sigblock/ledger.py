@@ -37,17 +37,37 @@ def block_hash(b: dict) -> str:
     return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def check_chain(chain: list) -> bool:
-    prev = GENESIS
+TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def parse_time(s: str) -> dt.datetime:
+    return dt.datetime.strptime(s, TIME_FORMAT).replace(tzinfo=dt.timezone.utc)
+
+
+def check_chain(chain) -> bool:
+    """Cadeia íntegra: índices seguidos, cada bloco aponta para o hash do anterior, hashes corretos e
+    timestamps que nunca recuam (é a sequência de blocos que dá credibilidade à data de cada registo).
+    Usada pelo ledger no arranque e pelo verificador no passo 8 (cadeia recebida pela rede)."""
+    if not isinstance(chain, list):
+        return False
+    prev, prev_t = GENESIS, None
     for i, b in enumerate(chain):
+        if not isinstance(b, dict):
+            return False
         if b.get("index") != i or b.get("prevHash") != prev or b.get("hash") != block_hash(b):
             return False
-        prev = b["hash"]
+        try:
+            t = parse_time(b.get("timestamp"))
+        except (TypeError, ValueError):
+            return False
+        if prev_t is not None and t < prev_t:
+            return False
+        prev, prev_t = b["hash"], t
     return True
 
 
 def now() -> str:
-    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return dt.datetime.now(dt.timezone.utc).strftime(TIME_FORMAT)
 
 
 class Ledger:

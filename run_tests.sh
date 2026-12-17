@@ -229,11 +229,11 @@ fi
 # ------------------------------------------------------------------------------
 # Step 3: Run Automated Unit & Subsystem Test Suite
 # ------------------------------------------------------------------------------
-print_header "Step 3: Automated Unit & Subsystem Test Suite (34 Tests)"
+print_header "Step 3: Automated Unit & Subsystem Test Suite (42 Tests)"
 log_info "Executing test suite via unittest discover..."
 
 if (cd "${SCRIPT_DIR}" && "$PY" -m unittest discover -s tests -v); then
-    log_success "All 34 unit and subsystem tests passed successfully."
+    log_success "All 42 unit and subsystem tests passed successfully."
 else
     log_error "Unit test suite encountered failures!"
     OVERALL_SUCCESS=false

@@ -22,6 +22,9 @@ DID_METHOD = "did:project_ledger"
 OID_EXT_DID_METHOD = "1.3.6.1.4.1.99999.2.1"   # pedido: método DID pretendido
 OID_EXT_DID_EVIDENCE = "1.3.6.1.4.1.99999.2.2"  # token: DID da evidência
 OID_TSA_POLICY = "1.3.6.1.4.1.99999.2.3"
+# Extensões do TSTInfo que o cliente e o verificador sabem interpretar; uma extensão crítica fora deste
+# conjunto obriga a recusar o token (RFC 5280 §4.2, aplicado às extensões do TSTInfo).
+KNOWN_TOKEN_EXTENSIONS = {OID_EXT_DID_EVIDENCE}
 
 # Conteúdo do DID document de evidência (ver tsa.py) e política anunciada nele.
 EVIDENCE_TYPE = "TSASignatureEvidenceDIDDocument"
