@@ -14,7 +14,8 @@ PKI_DIR = Path(os.environ.get("SIGBLOCK_PKI", ROOT / "pki"))
 LEDGER_PORT = int(os.environ.get("SIGBLOCK_LEDGER_PORT", 8443))
 TSA_PORT = int(os.environ.get("SIGBLOCK_TSA_PORT", 8444))
 LEDGER_URL = f"https://localhost:{LEDGER_PORT}"
-TSA_URL = f"https://localhost:{TSA_PORT}/tsr"
+TSA_PATH = "/tsr"                          # único caminho em que a TSA aceita pedidos
+TSA_URL = f"https://localhost:{TSA_PORT}{TSA_PATH}"
 LEDGER_DATA = Path(os.environ.get("SIGBLOCK_LEDGER_DATA", ROOT / "ledger-data" / "chain.jsonl"))
 
 DID_METHOD = "did:project_ledger"

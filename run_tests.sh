@@ -229,11 +229,17 @@ fi
 # ------------------------------------------------------------------------------
 # Step 3: Run Automated Unit & Subsystem Test Suite
 # ------------------------------------------------------------------------------
-print_header "Step 3: Automated Unit & Subsystem Test Suite (48 Tests)"
+print_header "Step 3: Automated Unit & Subsystem Test Suite"
 log_info "Executing test suite via unittest discover..."
 
-if (cd "${SCRIPT_DIR}" && "$PY" -m unittest discover -s tests -v); then
-    log_success "All 48 unit and subsystem tests passed successfully."
+# Output is shown live and also kept, so the test count comes from unittest itself ("Ran N tests").
+UNITTEST_LOG="${TEST_TMP_DIR}/unittest.log"
+(cd "${SCRIPT_DIR}" && "$PY" -m unittest discover -s tests -v) 2>&1 | tee "${UNITTEST_LOG}"
+UNITTEST_STATUS=${PIPESTATUS[0]}
+TEST_COUNT=$(sed -n 's/^Ran \([0-9][0-9]*\) tests\{0,1\} in .*/\1/p' "${UNITTEST_LOG}" | tail -1)
+
+if [ "${UNITTEST_STATUS}" -eq 0 ]; then
+    log_success "All ${TEST_COUNT:-?} unit and subsystem tests passed successfully."
 else
     log_error "Unit test suite encountered failures!"
     OVERALL_SUCCESS=false

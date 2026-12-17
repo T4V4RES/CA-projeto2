@@ -8,7 +8,8 @@ ledger, método DID inválido, extensão crítica/política desconhecidas (no pe
 TSA fora da CA (cliente recusa; verificador só avisa), ESSCertIDv2, formato do DID, persistência do ledger,
 ledger que mente sobre a data de registo ou o identificador do bloco, timestamps da cadeia que recuam e
 respostas malformadas (TSA em baixo/HTTP/DER inválido, ledger com JSON/campos inválidos, ficheiro da cadeia
-ilegível) tratadas como falhas e não como exceções.
+ilegível) tratadas como falhas e não como exceções, caminho/versão do pedido à TSA e colisão de identificadores
+no ledger.
 
 Código importado: unittest/tempfile/subprocess (standard), asn1crypto, requests (via sigblock).
 Correr:  .venv/bin/python -m unittest discover -s tests -v
@@ -26,6 +27,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "sigblock"))
 
@@ -381,6 +383,14 @@ class LedgerAttacks(unittest.TestCase):
         r = requests.post(f"{LURL}/did", json={"tsa": "Projeto2 TSA"}, verify=str(GOOD / "ca.pem"))
         self.assertEqual(r.status_code, 401)
 
+    def test_ledger_identifier_clash_draws_again(self):
+        led = ledger_mod.Ledger()
+        with mock.patch.object(ledger_mod.secrets, "token_hex", side_effect=["a" * 16, "a" * 16, "b" * 16]):
+            first, second = led.register({"x": 1}), led.register({"x": 2})
+        self.assertEqual((first["id"], second["id"]), ("a" * 16, "b" * 16))
+        self.assertEqual(led.by_id["a" * 16]["document"]["x"], 1)    # o primeiro registo não foi substituído
+        self.assertTrue(ledger_mod.check_chain(led.chain))
+
     def test_ledger_records_registrant(self):
         sign.sign_bytes(DATA, TURL, pki_dir=GOOD)
         reg = LED.chain[-1]["registrant"]
@@ -415,6 +425,19 @@ class TsaBehaviour(unittest.TestCase):
             "hash_algorithm": {"algorithm": "sha256"}, "hashed_message": b"curto"}})
         r = requests.post(TURL, data=req.dump(), verify=str(GOOD / "ca.pem"))
         self.assertEqual(cmsutil.TimeStampResp.load(r.content)["status"]["status"].native, "rejection")
+
+    def test_request_version_must_be_v1(self):
+        req = sign.build_request(b"assinatura"); req["version"] = 2
+        with self.assertRaises(sign.TsaRefused) as c:
+            sign.post_request(req, TURL, GOOD / "ca.pem")
+        self.assertIn("versão do pedido", str(c.exception))
+
+    def test_tsa_only_answers_on_its_path(self):
+        import requests
+        req = sign.build_request(b"assinatura")
+        r = requests.post(TURL.replace("/tsr", "/outro"), data=req.dump(), verify=str(GOOD / "ca.pem"))
+        self.assertEqual(r.status_code, 404)
+        sign.post_request(req, TURL, GOOD / "ca.pem")       # o mesmo pedido (nonce por usar) é aceite em /tsr
 
     def test_unknown_critical_extension_rejected(self):
         from asn1crypto import tsp

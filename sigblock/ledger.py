@@ -88,6 +88,8 @@ class Ledger:
     def register(self, doc: dict, registrant: dict | None = None) -> dict:
         with self.lock:
             ident = secrets.token_hex(8)
+            while ident in self.by_id:                # colisão (improvável com 64 bits): sorteia outro
+                ident = secrets.token_hex(8)
             did = f"{DID_METHOD}:{ident}"
             doc = dict(doc, id=did)  # o ledger impõe o id (a TSA não escolhe o identificador)
             prev = self.chain[-1]["hash"] if self.chain else GENESIS

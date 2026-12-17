@@ -139,11 +139,11 @@ def main():
     ap.add_argument("--did-method", default=DID_METHOD, help="método DID pedido à TSA (extensão do pedido)")
     a = ap.parse_args()
     try:
-        der = sign_bytes(open(a.file, "rb").read(), a.tsa, a.did_method)
+        der = sign_bytes(Path(a.file).read_bytes(), a.tsa, a.did_method)
     except TsaRefused as e:
         raise SystemExit(str(e))
     out = a.o or a.file + ".p7s"
-    open(out, "wb").write(der)
+    Path(out).write_bytes(der)
     tok = cms.ContentInfo.load(der)["content"]["signer_infos"][0]["unsigned_attrs"][0]["values"][0]
     info = tsp.TSTInfo.load(tok["content"]["encap_content_info"]["content"].contents)
     print(f"assinatura escrita em {out}\n  token da TSA validado; DID da evidência: "

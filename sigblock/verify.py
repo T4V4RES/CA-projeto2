@@ -11,6 +11,7 @@ import argparse
 import datetime as dt
 import hashlib
 import sys
+from pathlib import Path
 
 import requests
 from asn1crypto import cms, tsp
@@ -243,7 +244,7 @@ def main():
     ap.add_argument("--tolerance", type=int, default=120,
                     help="segundos máximos entre datas (o DID document pode impor um valor menor)")
     a = ap.parse_args()
-    rep = verify(open(a.file, "rb").read(), open(a.sig, "rb").read(), a.ledger, a.tolerance)
+    rep = verify(Path(a.file).read_bytes(), Path(a.sig).read_bytes(), a.ledger, a.tolerance)
     print("\nRESULTADO:", "VÁLIDO" if rep.valid else f"INVÁLIDO (passos {rep.failed})")
     sys.exit(0 if rep.valid else 1)
 

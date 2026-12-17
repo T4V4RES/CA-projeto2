@@ -18,7 +18,7 @@ from asn1crypto import cms, core, tsp, x509 as ax509
 
 import cmsutil
 from common import (DID_METHOD, EVIDENCE_TARGET, EVIDENCE_TYPE, HASHES, LEDGER_URL, MAX_REGISTRATION_DELAY,
-                    OID_EXT_DID_EVIDENCE, OID_EXT_DID_METHOD, OID_TSA_POLICY, PKI_DIR, TSA_PORT)
+                    OID_EXT_DID_EVIDENCE, OID_EXT_DID_METHOD, OID_TSA_POLICY, PKI_DIR, TSA_PATH, TSA_PORT)
 
 KNOWN_REQUEST_EXTENSIONS = {OID_EXT_DID_METHOD}
 
@@ -69,6 +69,8 @@ class Tsa:
             req = tsp.TimeStampReq.load(body); req.native
         except Exception:
             return reject("pedido ASN.1 inválido")
+        if req["version"].native != "v1":            # RFC 3161 §2.4.1: só existe a versão 1
+            return reject(f"versão do pedido não suportada: {req['version'].native}")
         mi = req["message_imprint"]
         alg = mi["hash_algorithm"]["algorithm"].native
         if alg not in HASHES:
@@ -132,6 +134,9 @@ class Tsa:
 
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
+        if self.path != TSA_PATH:
+            self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers()
+            return
         n = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(n) if n <= 64 * 1024 else b""
         try:
