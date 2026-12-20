@@ -287,7 +287,8 @@ class LedgerAttacks(unittest.TestCase):
         p7s = sign.sign_bytes(DATA, turl, pki_dir=GOOD)
         ident = led.chain[-1]["id"]
         led.by_id[ident] = copy.deepcopy(led.by_id[ident])
-        led.by_id[ident]["timestamp"] = shift(led.by_id[ident]["timestamp"], 5)
+        gen = led.by_id[ident]["document"]["signatureDate"]
+        led.by_id[ident]["timestamp"] = shift(gen, 1) if led.by_id[ident]["timestamp"] == gen else gen
         rep = run(DATA, p7s, lurl)
         self.assertEqual(rep.state(7), "OK", rep.items)
         self.assertEqual(rep.state(8), "FALHA", rep.items)

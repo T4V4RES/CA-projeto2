@@ -20,7 +20,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID
 
 import cmsutil
 from common import (DID_METHOD, DID_RESOLVERS, EVIDENCE_TARGET, EVIDENCE_TYPE, KNOWN_TOKEN_EXTENSIONS,
-                    OID_EXT_DID_EVIDENCE, PKI_DIR, digest, parse_did)
+                    MAX_REGISTRATION_DELAY, OID_EXT_DID_EVIDENCE, PKI_DIR, digest, parse_did)
 from ledger import check_chain, parse_time
 
 
@@ -86,7 +86,7 @@ def _read_evidence(r: requests.Response, tolerance):
     if isinstance(delay, bool) or not isinstance(delay, (int, float)):
         raise ValueError(f"maxRegistrationDelaySeconds não numérico: {delay!r}")
     reg = parse_time(rec.get("registrationDate"))
-    return rec, doc, registrant, policy, reg, min(tolerance, delay)
+    return rec, doc, registrant, policy, reg, min(MAX_REGISTRATION_DELAY, tolerance, delay)
 
 
 def verify(data: bytes, p7s: bytes, ledger=None, tolerance=120, pki_dir=PKI_DIR, quiet=False) -> Report:
@@ -210,13 +210,13 @@ def _verify(rep, data, p7s, resolvers, tolerance, pki_dir):
     rep.step(7, doc.get("documentHash") == mi["hashed_message"].native.hex() and doc.get("hashAlgorithm") == alg,
              "message imprint coincide")
     delta = (reg - gen).total_seconds()
-    rep.step(7, -2 <= delta <= tol, f"registo no ledger {delta:+.0f}s face ao genTime (tolerância {tol}s)")
+    rep.step(7, 0 <= delta <= tol, f"Ledger registration: {delta:+.0f}s from genTime (allowed: 0 to {tol}s)")
     st = signed.get("signing_time")
     if st is None:
         rep.step(7, False, "assinatura sem signingTime: data declarada não verificada", fatal=False)
     else:
         d = (gen - st).total_seconds()
-        rep.step(7, -2 <= d <= tol, f"signingTime declarado ({_iso(st)}) {d:+.0f}s antes do genTime (tolerância {tol}s)")
+        rep.step(7, -2 <= d <= tolerance, f"signingTime declarado ({_iso(st)}) {d:+.0f}s antes do genTime (tolerância {tolerance}s)")
 
     # --- 8. integridade da cadeia do ledger (passo opcional no enunciado)
     try:
@@ -242,7 +242,7 @@ def main():
     ap.add_argument("file"); ap.add_argument("sig")
     ap.add_argument("--ledger", help=f"URL do ledger para {DID_METHOD} (por omissão: {DID_RESOLVERS[DID_METHOD]})")
     ap.add_argument("--tolerance", type=int, default=120,
-                    help="segundos máximos entre datas (o DID document pode impor um valor menor)")
+                    help="Maximum signing delay in seconds; can also shorten the Ledger registration window")
     a = ap.parse_args()
     rep = verify(Path(a.file).read_bytes(), Path(a.sig).read_bytes(), a.ledger, a.tolerance)
     print("\nRESULTADO:", "VÁLIDO" if rep.valid else f"INVÁLIDO (passos {rep.failed})")

@@ -25,6 +25,14 @@ e a cadeia do ledger.
 O DID document indica onde está a evidência (`service`), que dados validar (`documentHash`, `hashAlgorithm`, `target`),
 que TSA a criou (`tsa`, `tsaCertificateSha256`) e que política se aplica (`verificationPolicy`).
 
+## Registration time (step 7)
+
+The TSA and Ledger share a clock and record whole seconds, so two consecutive events can have the same timestamp.
+The verifier accepts a Ledger registration from 0 to 5 seconds after `genTime`, inclusive.
+Five seconds is a project limit for local HTTPS registration, not a requirement of the assignment.
+A stricter evidence policy or a smaller `--tolerance` can shorten this window.
+The signer may use a different clock: by default, `signingTime` can be up to 120 seconds before or 2 seconds after `genTime`.
+
 ## Executar
 ```
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt

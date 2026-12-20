@@ -1,4 +1,5 @@
-"""Ledger minimalista (append-only, encadeado por hash, persistente) servido por HTTPS.
+"""
+Ledger minimalista (append-only, encadeado por hash, persistente) servido por HTTPS.
 
 POST /did        corpo: documento DID (JSON), exige certificado de cliente TLS (mTLS) emitido pela CA
                  -> {"did": "did:project_ledger:<id>", "registered": "..."}

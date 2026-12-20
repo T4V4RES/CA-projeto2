@@ -30,7 +30,7 @@ KNOWN_TOKEN_EXTENSIONS = {OID_EXT_DID_EVIDENCE}
 # Conteúdo do DID document de evidência (ver tsa.py) e política anunciada nele.
 EVIDENCE_TYPE = "TSASignatureEvidenceDIDDocument"
 EVIDENCE_TARGET = "signerInfo.signature"   # o message imprint é o digest do valor da assinatura
-MAX_REGISTRATION_DELAY = 120               # s entre o genTime e o registo no ledger
+MAX_REGISTRATION_DELAY = 5  # Whole seconds from genTime to Ledger registration.
 
 # Resolução de DIDs: método -> URL base do ledger que o serve (passo 6: "ledger identificado pelo DID").
 DID_RESOLVERS = {DID_METHOD: LEDGER_URL}
