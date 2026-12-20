@@ -1,12 +1,14 @@
-"""TSA personalizada (mimetiza RFC 3161) que regista evidência no ledger e a referencia por DID.
-
-Fluxo: pedido DER (TimeStampReq) -> escolhe genTime/serial -> regista DID document no ledger
-(autenticada por mTLS) -> insere o DID numa extensão do TSTInfo -> assina (CMS) -> TimeStampResp.
-O DID é criado ANTES da assinatura, porque a extensão faz parte do conteúdo assinado.
-
-Código importado (bibliotecas, não copiado): asn1crypto (tsp/cms/core/x509), cryptography (RSA, via
-cmsutil), requests (cliente HTTPS do ledger). O resto é nosso.
 """
+Issue RFC 3161-style timestamps that reference ledger evidence by DID.
+
+Decode the DER request, choose genTime and a serial number, then register
+the evidence over mTLS. The ledger must issue the DID before the TSA signs
+TSTInfo because the signed content includes the DID extension.
+
+Dependencies: asn1crypto for ASN.1, cryptography for RSA via cmsutil and
+requests for the ledger HTTPS client.
+"""
+
 import datetime as dt
 import hashlib
 import ssl
@@ -30,14 +32,17 @@ def reject(info: str, bit="bad_request") -> bytes:
 
 class Tsa:
     def __init__(self, pki_dir=PKI_DIR, ledger_url=LEDGER_URL, mutate=None, ca_pem=None, client_pki=None):
-        """`mutate(evidence: dict) -> dict` só existe para os testes (forjar evidência incoerente).
-        `client_pki`: diretório com o certificado de cliente TLS (tsa-client.*) usado no ledger;
-        por omissão o mesmo de `pki_dir`."""
+        """
+        Configure the TSA signing identity and ledger client credentials.
+
+        client_pki defaults to pki_dir and supplies the tsa-client certificate
+        and key. Tests use mutate to simulate inconsistent evidence.
+        """
         self.cert = cmsutil.load_cert(pki_dir / "tsa.pem")
         self.key = cmsutil.load_key(pki_dir / "tsa.key")
         self.cn = self.cert.subject.native["common_name"]
         self.cert_sha256 = hashlib.sha256(self.cert.dump()).hexdigest()
-        self.ca = str(ca_pem or pki_dir / "ca.pem")   # CA que autentica o TLS do ledger
+        self.ca = str(ca_pem or pki_dir / "ca.pem")  # Trust anchor for ledger TLS.
         cdir = client_pki or pki_dir
         self.client = (str(cdir / "tsa-client.pem"), str(cdir / "tsa-client.key"))
         self.ledger_url = ledger_url
@@ -47,7 +52,7 @@ class Tsa:
         self.lock = threading.Lock()
 
     def evidence(self, mi, alg: str, gen: dt.datetime, serial: int) -> dict:
-        """DID document de evidência: onde está, que dados validar, que TSA o criou e que política aplicar."""
+        """Describe the evidence, issuing TSA, ledger endpoint and validation policy."""
         return {
             "@context": ["https://www.w3.org/ns/did/v1"],
             "type": EVIDENCE_TYPE,
@@ -68,31 +73,31 @@ class Tsa:
         try:
             req = tsp.TimeStampReq.load(body); req.native
         except Exception:
-            return reject("pedido ASN.1 inválido")
-        if req["version"].native != "v1":            # RFC 3161 §2.4.1: só existe a versão 1
-            return reject(f"versão do pedido não suportada: {req['version'].native}")
+            return reject("invalid ASN.1 request")
+        if req["version"].native != "v1":  # RFC 3161 §2.4.1 defines only v1.
+            return reject(f"unsupported request version: {req['version'].native}")
         mi = req["message_imprint"]
         alg = mi["hash_algorithm"]["algorithm"].native
         if alg not in HASHES:
-            return reject("algoritmo de hash não suportado", "bad_alg")
+            return reject("unsupported hash algorithm", "bad_alg")
         if len(mi["hashed_message"].native) != HASHES[alg]().digest_size:
-            return reject("comprimento do digest incorreto", "bad_data_format")
+            return reject("incorrect digest length", "bad_data_format")
         if req["req_policy"].native is not None and req["req_policy"].dotted != OID_TSA_POLICY:
-            return reject(f"política não suportada: {req['req_policy'].dotted}", "unaccepted_policy")
+            return reject(f"unsupported policy: {req['req_policy'].dotted}", "unaccepted_policy")
 
         exts = req["extensions"] if req["extensions"].native else []
         for ext in exts:
             if ext["critical"].native and ext["extn_id"].dotted not in KNOWN_REQUEST_EXTENSIONS:
-                return reject(f"extensão crítica desconhecida: {ext['extn_id'].dotted}", "unaccepted_extension")
+                return reject(f"unknown critical extension: {ext['extn_id'].dotted}", "unaccepted_extension")
         method = cmsutil.utf8_extension(req["extensions"], OID_EXT_DID_METHOD) or DID_METHOD
         if method != DID_METHOD:
-            return reject(f"método DID não suportado: {method}", "unaccepted_extension")
+            return reject(f"unsupported DID method: {method}", "unaccepted_extension")
 
         nonce = req["nonce"].native
         with self.lock:
             if nonce is not None:
-                if nonce in self.nonces:     # anti-replay: o mesmo pedido não é selado duas vezes
-                    return reject("nonce repetido (replay)")
+                if nonce in self.nonces:  # Do not timestamp the same nonce twice.
+                    return reject("duplicate nonce (replay)")
                 self.nonces.add(nonce)
             self.serial += 1; serial = self.serial
         gen = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
@@ -105,14 +110,14 @@ class Tsa:
             did = r.json()["did"]
         except (requests.RequestException, ValueError, KeyError) as e:
             with self.lock:
-                self.nonces.discard(nonce)   # o pedido não foi selado; pode ser repetido
-            print(f"[tsa] registo no ledger falhou: {e}", flush=True)
-            return reject("registo da evidência no ledger falhou", "system_failure")
+                self.nonces.discard(nonce)  # Allow a retry after a failed registration.
+            print(f"[tsa] ledger registration failed: {e}", flush=True)
+            return reject("could not register evidence in the ledger", "system_failure")
 
         tst = tsp.TSTInfo({
             "version": "v1", "policy": OID_TSA_POLICY, "message_imprint": mi,
             "serial_number": serial, "gen_time": gen,
-            "accuracy": {"seconds": 1},      # genTime truncado ao segundo
+            "accuracy": {"seconds": 1},  # genTime has whole-second precision.
             **({"nonce": nonce} if nonce is not None else {}),
             "tsa": ax509.GeneralName({"directory_name": self.cert.subject}),
             "extensions": [{"extn_id": OID_EXT_DID_EVIDENCE, "critical": False,
@@ -142,8 +147,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             out = self.server.tsa.handle(body)
         except Exception as e:
-            print("[tsa] erro:", e, flush=True)
-            out = reject("erro interno", "system_failure")
+            print("[tsa] error:", e, flush=True)
+            out = reject("internal error", "system_failure")
         self.send_response(200)
         self.send_header("Content-Type", "application/timestamp-reply")
         self.send_header("Content-Length", str(len(out)))
