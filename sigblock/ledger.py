@@ -70,6 +70,10 @@ def now() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime(TIME_FORMAT)
 
 
+class ClockRollbackError(Exception):
+    """The Ledger clock is behind the last recorded block."""
+
+
 class Ledger:
     def __init__(self, path: Path | None = None):
         self.path = Path(path) if path else None
@@ -87,13 +91,16 @@ class Ledger:
 
     def register(self, doc: dict, registrant: dict | None = None) -> dict:
         with self.lock:
+            timestamp = now()
+            if self.chain and parse_time(timestamp) < parse_time(self.chain[-1]["timestamp"]):
+                raise ClockRollbackError("Ledger clock is behind the last block; retry later")
             ident = secrets.token_hex(8)
             while ident in self.by_id:                # colisão (improvável com 64 bits): sorteia outro
                 ident = secrets.token_hex(8)
             did = f"{DID_METHOD}:{ident}"
             doc = dict(doc, id=did)  # o ledger impõe o id (a TSA não escolhe o identificador)
             prev = self.chain[-1]["hash"] if self.chain else GENESIS
-            b = {"index": len(self.chain), "timestamp": now(), "id": ident, "document": doc,
+            b = {"index": len(self.chain), "timestamp": timestamp, "id": ident, "document": doc,
                  "registrant": registrant, "prevHash": prev}
             b["hash"] = block_hash(b)
             if self.path:
@@ -136,7 +143,10 @@ class Handler(BaseHTTPRequestHandler):
             assert isinstance(doc, dict)
         except Exception:
             return self._send(400, {"error": "documento JSON inválido"})
-        b = self.server.ledger.register(doc, registrant)
+        try:
+            b = self.server.ledger.register(doc, registrant)
+        except ClockRollbackError as exc:
+            return self._send(503, {"error": str(exc)})
         self._send(201, {"did": b["document"]["id"], "registered": b["timestamp"]})
 
     def do_GET(self):

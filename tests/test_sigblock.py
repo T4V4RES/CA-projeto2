@@ -535,6 +535,44 @@ class Units(unittest.TestCase):
 
 
 class Persistence(unittest.TestCase):
+    def test_clock_rollback_preserves_chain_and_allows_recovery(self):
+        path = TMP / "rollback.jsonl"
+        led = ledger_mod.Ledger(path)
+        stamp = "2026-12-20T10:00:05Z"
+        with mock.patch.object(ledger_mod, "now", return_value=stamp) as clock:
+            first = led.register({})
+            saved = path.read_bytes()
+            clock.return_value = shift(stamp, -1)
+            with self.assertRaises(ledger_mod.ClockRollbackError):
+                led.register({})
+            self.assertEqual(led.chain, [first])
+            self.assertEqual(led.by_id, {first["id"]: first})
+            self.assertEqual(path.read_bytes(), saved)
+            self.assertEqual(ledger_mod.Ledger(path).chain, [first])
+
+            clock.return_value = stamp
+            led.register({})
+            clock.return_value = shift(stamp, 1)
+            led.register({})
+            self.assertEqual([b["timestamp"] for b in ledger_mod.Ledger(path).chain],
+                             [stamp, stamp, shift(stamp, 1)])
+
+    def test_clock_rollback_returns_503_and_allows_same_tsa_request(self):
+        import requests
+        led, lurl, turl = start_stack(BASE + 80)
+        first = led.register({})
+        req = sign.build_request(DATA)
+        with mock.patch.object(ledger_mod, "now", return_value=shift(first["timestamp"], -1)):
+            response = requests.post(f"{lurl}/did", json={}, cert=client(),
+                                     verify=str(GOOD / "ca.pem"), timeout=5)
+            self.assertEqual(response.status_code, 503)
+            self.assertNotIn("did", response.json())
+            with self.assertRaisesRegex(sign.TsaRefused, "ledger"):
+                sign.post_request(req, turl, GOOD / "ca.pem")
+            self.assertEqual(led.chain, [first])
+        sign.post_request(req, turl, GOOD / "ca.pem")
+        self.assertEqual(len(led.chain), 2)
+
     def test_chain_survives_restart_and_detects_corruption(self):
         f = TMP / "ledger" / "chain.jsonl"
         a = ledger_mod.Ledger(f)
