@@ -1,531 +1,304 @@
 #!/usr/bin/env bash
-# ==============================================================================
-# CA - APPLIED CRYPTOGRAPHY: AUTOMATED TEST RUNNER
-# Digital Signatures with Distributed Date Validation (MCiber, UA)
-# ==============================================================================
-#
-# TESTING INFRASTRUCTURE GUIDELINES & RULES:
-# ------------------------------------------------------------------------------
-# 1. NON-DISRUPTIVE ISOLATION:
-#    - Tests MUST NOT interfere with or disrupt any running development instances.
-#    - The test runner provisions its own isolated infrastructure, using separate
-#      high-range TCP ports (28443, 28444, 28445 vs dev 8443, 8444), separate
-#      temporary ledger files, and dedicated temporary directories, ensuring zero
-#      disruption to active development environments.
-#
-# 2. REPRODUCIBILITY & IDEMPOTENCY:
-#    - Tests MUST produce identical, verifiable outcomes regardless of how many
-#      times the suite is executed.
-#    - Prior to execution, residual test processes and test ports are purged.
-#    - On script completion (or on SIGINT/SIGTERM), an automated cleanup trap tears
-#      down test infrastructure and removes test volumes so every run starts clean.
-#
-# 3. FAULT TOLERANCE & CI COMPLIANCE:
-#    - If any single test step or assertion fails, the suite MUST NOT abort early.
-#    - It must execute the entire testing suite so that all regressions are visible.
-#    - All failed steps are recorded in the FAILED_STEPS array.
-#    - At the end of the run, a consolidated failure report is displayed.
-#    - The process exits with a non-zero code (1) on failure so that CI pipelines
-#      and automation tools catch errors reliably, or exit code (0) on total success.
-#
-# 4. HUMAN-READABLE OUTPUT:
-#    - All output must be formatted with standardized, color-coded status prefixes:
-#      [INFO], [SUCCESS], [WARNING], [ERROR].
-#    - Section banners clearly delineate individual test phases.
-#    - Test executions display full output for real-time inspection.
-# ==============================================================================
+# Stop on setup errors and report independent check failures together.
+set -uo pipefail
 
-# Note: We do NOT use 'set -e' here because we want all test phases to run
-# even if an earlier step fails.
-set -u
+cd "$(dirname "$0")" || exit 1
+PYTHON="$PWD/.venv/bin/python"
+if [[ ! -x "$PYTHON" ]]; then
+    PYTHON=python3
+fi
 
-# ANSI Color Formatting
-GREEN='\033[0;32m'
-RED='\033[0;31m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-CYAN='\033[0;36m'
-BOLD='\033[1m'
-NC='\033[0m' # No Color
+WORK_DIR=$(mktemp -d) || exit 1
+export SIGBLOCK_PKI="$WORK_DIR/pki"
+export SIGBLOCK_LEDGER_DATA="$WORK_DIR/chain.jsonl"
+export SIGBLOCK_LEDGER_PORT=28443
+export SIGBLOCK_TSA_PORT=28444
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CA_CERT="$SIGBLOCK_PKI/ca.pem"
+DOCUMENT="$WORK_DIR/contract.txt"
+SIGNATURE="$DOCUMENT.p7s"
+TOKEN="$WORK_DIR/token.der"
+IMPRINT=""
 FAILED_STEPS=()
-OVERALL_SUCCESS=true
-TEST_PIDS=()
+LEDGER_PID=""
+TSA_PID=""
 
-log_info() {
-    echo -e "${BLUE}[INFO]${NC} $1"
-}
-
-log_success() {
-    echo -e "${GREEN}[SUCCESS]${NC} $1"
-}
-
-log_warning() {
-    echo -e "${YELLOW}[WARNING]${NC} $1"
-}
-
-log_error() {
-    echo -e "${RED}[ERROR]${NC} $1"
-}
-
-print_header() {
-    echo -e "\n${YELLOW}====================================================${NC}"
-    echo -e "${YELLOW}${BOLD}  $1${NC}"
-    echo -e "${YELLOW}====================================================${NC}\n"
-}
-
-print_header "CA Proj 2: Digital Signatures with Distributed Date Validation Test Suite"
-
-# Locate Python Interpreter (prefer virtualenv if present)
-PY="${SCRIPT_DIR}/.venv/bin/python"
-if [ ! -x "$PY" ]; then
-    PY="$(command -v python3)"
-fi
-log_info "Using Python runtime: ${PY}"
-
-# ------------------------------------------------------------------------------
-# Test Environment Configuration (Completely Isolated from Dev)
-# ------------------------------------------------------------------------------
-# Isolated High-Range TCP Ports (Dev uses 8443 / 8444)
-TEST_LEDGER_PORT="28443"
-TEST_TSA_PORT="28444"
-TEST_LEDGER_ALT_PORT="28445"
-
-TEST_LEDGER_URL="https://localhost:${TEST_LEDGER_PORT}"
-TEST_TSA_URL="https://localhost:${TEST_TSA_PORT}/tsr"
-
-# Create a dedicated, isolated temporary test workspace
-TEST_TMP_DIR=$(mktemp -d /tmp/sigblock_test_XXXXXX)
-TEST_PKI_DIR="${TEST_TMP_DIR}/pki"
-TEST_LEDGER_DATA="${TEST_TMP_DIR}/chain.jsonl"
-mkdir -p "${TEST_PKI_DIR}"
-
-# Export environment variables for isolated child processes
-export SIGBLOCK_LEDGER_PORT="${TEST_LEDGER_PORT}"
-export SIGBLOCK_TSA_PORT="${TEST_TSA_PORT}"
-export SIGBLOCK_LEDGER_DATA="${TEST_LEDGER_DATA}"
-export SIGBLOCK_PKI="${TEST_PKI_DIR}"
-
-log_info "Isolated test workspace created at: ${TEST_TMP_DIR}"
-log_info "Dedicated test ledger chain:         ${TEST_LEDGER_DATA}"
-log_info "Dedicated test PKI directory:        ${TEST_PKI_DIR}"
-log_info "Isolated ports - Ledger: :${TEST_LEDGER_PORT}, TSA: :${TEST_TSA_PORT}"
-
-# ------------------------------------------------------------------------------
-# Cleanup Trap for Isolated Test Infrastructure and Artifacts
-# ------------------------------------------------------------------------------
 cleanup() {
-    local exit_code=$?
-    echo ""
-    log_info "Cleaning up isolated test infrastructure (workspace: ${TEST_TMP_DIR})..."
-
-    # 1. Terminate tracked background test processes
-    for pid in "${TEST_PIDS[@]}"; do
-        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    local pid
+    for pid in "$TSA_PID" "$LEDGER_PID"; do
+        if [[ -n "$pid" ]]; then
             kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
         fi
     done
-
-    # 2. Safety purge on isolated test ports only (never touches dev ports 8443 / 8444)
-    for p in "$TEST_LEDGER_PORT" "$TEST_TSA_PORT" "$TEST_LEDGER_ALT_PORT"; do
-        if command -v fuser &>/dev/null; then
-            fuser -k -s "${p}/tcp" 2>/dev/null || true
-        fi
-    done
-
-    # 3. Remove dedicated test temporary directory
-    if [ -d "$TEST_TMP_DIR" ]; then
-        rm -rf "$TEST_TMP_DIR"
-    fi
-
-    log_success "Isolated test infrastructure cleanly destroyed. Active dev instances untouched."
-    exit "$exit_code"
+    rm -rf "$WORK_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-# Pre-flight purge of residual test ports (idempotency guarantee)
-for p in "$TEST_LEDGER_PORT" "$TEST_TSA_PORT" "$TEST_LEDGER_ALT_PORT"; do
-    if command -v fuser &>/dev/null; then
-        fuser -k -s "${p}/tcp" 2>/dev/null || true
-    fi
-done
+heading() {
+    printf '\n== %s ==\n' "$1"
+}
 
-# ------------------------------------------------------------------------------
-# Step 1: Tooling and Environment Validation
-# ------------------------------------------------------------------------------
-print_header "Step 1: Tooling & Environment Verification"
-TOOLING_VALID=true
-
-for tool in python3 curl openssl; do
-    if command -v "$tool" &>/dev/null; then
-        log_success "Required tool '$tool' is available ($(command -v "$tool"))."
+check() {
+    local label=$1
+    shift
+    if "$@"; then
+        printf '\033[32m[PASS]\033[0m %s\n' "$label"
     else
-        log_error "Required tool '$tool' is MISSING from PATH!"
-        TOOLING_VALID=false
+        printf '\033[31m[FAIL]\033[0m %s\n' "$label" >&2
+        FAILED_STEPS+=("$label")
+        return 1
     fi
-done
+}
 
-# Verify critical Python packages (asn1crypto, cryptography, requests)
-log_info "Verifying required Python cryptographic and networking libraries..."
-if "$PY" -c "import asn1crypto, cryptography, requests" 2>/dev/null; then
-    log_success "Python libraries 'asn1crypto', 'cryptography', and 'requests' are installed."
-else
-    log_error "Missing required Python dependencies! Run 'pip install -r requirements.txt'."
-    TOOLING_VALID=false
-fi
-
-if [ "$TOOLING_VALID" = false ]; then
-    OVERALL_SUCCESS=false
-    FAILED_STEPS+=("Tooling & Environment Check")
-fi
-
-# ------------------------------------------------------------------------------
-# Step 2: Isolated PKI Infrastructure Provisioning
-# ------------------------------------------------------------------------------
-print_header "Step 2: Isolated PKI Infrastructure Provisioning"
-log_info "Generating dedicated test PKI in ${TEST_PKI_DIR}..."
-
-PKI_BUILD_PASS=true
-if "$PY" "${SCRIPT_DIR}/sigblock/pki.py" --force; then
-    log_success "PKI generation executed successfully."
-else
-    log_error "PKI generation script failed!"
-    PKI_BUILD_PASS=false
-fi
-
-# Validate presence and critical extensions of generated certificates
-for cert_name in ca tsa tsa-client ledger tsa-tls signer; do
-    cert_path="${TEST_PKI_DIR}/${cert_name}.pem"
-    if [ -f "$cert_path" ]; then
-        log_success "Certificate '${cert_name}.pem' generated."
-    else
-        log_error "Missing certificate '${cert_name}.pem' in test PKI!"
-        PKI_BUILD_PASS=false
+finish() {
+    heading "Summary"
+    if (( ${#FAILED_STEPS[@]} )); then
+        printf 'Failed checks: %d\n' "${#FAILED_STEPS[@]}"
+        printf '  - %s\n' "${FAILED_STEPS[@]}"
+        exit 1
     fi
-done
+    echo "All checks passed."
+    exit 0
+}
 
-# Validate TSA Certificate contains ExtendedKeyUsage: timeStamping
-if openssl x509 -in "${TEST_PKI_DIR}/tsa.pem" -noout -text 2>/dev/null | grep -q "Time Stamping"; then
-    log_success "TSA certificate conforms to RFC 3161 (critical ExtendedKeyUsage: timeStamping)."
-else
-    log_error "TSA certificate missing critical Time Stamping EKU!"
-    PKI_BUILD_PASS=false
-fi
+require_setup() {
+    check "$@" || finish
+}
 
-# Validate TSA Client Certificate contains ExtendedKeyUsage: clientAuth (for ledger mTLS)
-if openssl x509 -in "${TEST_PKI_DIR}/tsa-client.pem" -noout -text 2>/dev/null | grep -q "TLS Web Client Authentication"; then
-    log_success "TSA mTLS client certificate verified (ExtendedKeyUsage: clientAuth)."
-else
-    log_error "TSA client certificate missing TLS Web Client Authentication EKU!"
-    PKI_BUILD_PASS=false
-fi
+# Run inline checks with the same module search path as the CLI tools.
+project_python() {
+    PYTHONPATH="$PWD/sigblock${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON" - "$@"
+}
 
-if [ "$PKI_BUILD_PASS" = false ]; then
-    OVERALL_SUCCESS=false
-    FAILED_STEPS+=("Isolated PKI Infrastructure Provisioning")
-fi
+check_certificates() {
+    project_python <<'PYTHON'
+from cryptography import x509
+from cryptography.x509.oid import ExtendedKeyUsageOID
 
-# ------------------------------------------------------------------------------
-# Step 3: Run Automated Unit & Subsystem Test Suite
-# ------------------------------------------------------------------------------
-print_header "Step 3: Automated Unit & Subsystem Test Suite (34 Tests)"
-log_info "Executing test suite via unittest discover..."
+from common import PKI_DIR
 
-if (cd "${SCRIPT_DIR}" && "$PY" -m unittest discover -s tests -v); then
-    log_success "All 34 unit and subsystem tests passed successfully."
-else
-    log_error "Unit test suite encountered failures!"
-    OVERALL_SUCCESS=false
-    FAILED_STEPS+=("Unit & Subsystem Test Suite")
-fi
+certs = {}
+for name in ("ca", "tsa", "tsa-client", "ledger", "tsa-tls", "signer"):
+    certs[name] = x509.load_pem_x509_certificate((PKI_DIR / f"{name}.pem").read_bytes())
 
-# ------------------------------------------------------------------------------
-# Step 4: Provision Isolated Live Test Services (Ledger & TSA)
-# ------------------------------------------------------------------------------
-print_header "Step 4: Provision Isolated Live Test Services"
-log_info "Starting isolated Ledger HTTPS server on port ${TEST_LEDGER_PORT}..."
-(cd "${SCRIPT_DIR}/sigblock" && "$PY" ledger.py > "${TEST_TMP_DIR}/ledger.log" 2>&1) &
-LEDGER_PID=$!
-TEST_PIDS+=($LEDGER_PID)
+tsa = certs["tsa"].extensions.get_extension_for_class(x509.ExtendedKeyUsage)
+if not tsa.critical or list(tsa.value) != [ExtendedKeyUsageOID.TIME_STAMPING]:
+    raise SystemExit("Expected a critical TSA EKU containing only timeStamping.")
 
-log_info "Starting isolated TSA HTTPS server on port ${TEST_TSA_PORT}..."
-(cd "${SCRIPT_DIR}/sigblock" && "$PY" tsa.py > "${TEST_TMP_DIR}/tsa.log" 2>&1) &
-TSA_PID=$!
-TEST_PIDS+=($TSA_PID)
+client = certs["tsa-client"].extensions.get_extension_for_class(x509.ExtendedKeyUsage)
+if ExtendedKeyUsageOID.CLIENT_AUTH not in client.value:
+    raise SystemExit("Missing clientAuth EKU on the TSA client certificate.")
+PYTHON
+}
 
-log_info "Waiting for isolated Ledger and TSA endpoints to report ready (timeout 15s)..."
-SERVICES_READY=true
-
-# Probe Ledger /chain endpoint over HTTPS using the test CA
-LEDGER_UP=false
-for _ in {1..15}; do
-    if curl -s --cacert "${TEST_PKI_DIR}/ca.pem" -m 1 "${TEST_LEDGER_URL}/chain" >/dev/null 2>&1; then
-        LEDGER_UP=true
-        break
+services_running() {
+    if ! kill -0 "$LEDGER_PID" 2>/dev/null; then
+        echo "Ledger failed to start on port $SIGBLOCK_LEDGER_PORT." >&2
+        return 1
     fi
-    sleep 0.5
-done
-
-if [ "$LEDGER_UP" = true ]; then
-    log_success "Ledger HTTPS service is UP on ${TEST_LEDGER_URL}"
-else
-    log_error "Ledger service timed out waiting for ready status! Log output:"
-    cat "${TEST_TMP_DIR}/ledger.log" 2>/dev/null || true
-    SERVICES_READY=false
-fi
-
-# Probe TSA /tsr endpoint over HTTPS using the test CA (empty POST gives 200 RFC 3161 rejection response)
-TSA_UP=false
-for _ in {1..15}; do
-    if curl -s --cacert "${TEST_PKI_DIR}/ca.pem" -X POST -m 1 "${TEST_TSA_URL}" >/dev/null 2>&1; then
-        TSA_UP=true
-        break
+    if ! kill -0 "$TSA_PID" 2>/dev/null; then
+        echo "TSA failed to start on port $SIGBLOCK_TSA_PORT." >&2
+        return 1
     fi
-    sleep 0.5
-done
+}
 
-if [ "$TSA_UP" = true ]; then
-    log_success "TSA RFC 3161 HTTPS service is UP on ${TEST_TSA_URL}"
-else
-    log_error "TSA service timed out waiting for ready status! Log output:"
-    cat "${TEST_TMP_DIR}/tsa.log" 2>/dev/null || true
-    SERVICES_READY=false
-fi
+wait_for_services() {
+    local deadline=$((SECONDS + 15))
+    # Each server prints its URL only after binding. Do not probe a different
+    # process that was already listening on one of the test ports.
+    until [[ -s "$WORK_DIR/ledger.log" && -s "$WORK_DIR/tsa.log" ]] &&
+          grep -Fq "[ledger] https://localhost:$SIGBLOCK_LEDGER_PORT " "$WORK_DIR/ledger.log" &&
+          grep -Fq "[tsa] https://localhost:$SIGBLOCK_TSA_PORT/tsr " "$WORK_DIR/tsa.log"; do
+        services_running || return 1
+        if (( SECONDS >= deadline )); then
+            echo "Timed out waiting for the Ledger and TSA to start." >&2
+            return 1
+        fi
+        sleep 0.1
+    done
 
-if [ "$SERVICES_READY" = false ]; then
-    OVERALL_SUCCESS=false
-    FAILED_STEPS+=("Isolated Live Services Provisioning")
-fi
+    project_python <<'PYTHON'
+import requests
 
-# ------------------------------------------------------------------------------
-# Step 5: End-to-End Signature & Distributed Date Verification Workflow
-# ------------------------------------------------------------------------------
-print_header "Step 5: End-to-End Signature & Distributed Date Verification"
+from common import LEDGER_URL, PKI_DIR, TSA_URL
 
-TEST_DOC="${TEST_TMP_DIR}/sample_contract.txt"
-TEST_SIG="${TEST_TMP_DIR}/sample_contract.txt.p7s"
-echo "CONTRATO TESTE - CA PROJETO 2 $(date -u)" > "$TEST_DOC"
+ca = str(PKI_DIR / "ca.pem")
+requests.get(f"{LEDGER_URL}/chain", verify=ca, timeout=5).raise_for_status()
+# The TSA responds to an empty request without issuing a timestamp.
+requests.post(TSA_URL, verify=ca, timeout=5).raise_for_status()
+PYTHON
+}
 
-log_info "Document created: $(cat "$TEST_DOC")"
+start_services() {
+    "$PYTHON" sigblock/ledger.py >"$WORK_DIR/ledger.log" 2>&1 &
+    LEDGER_PID=$!
+    "$PYTHON" sigblock/tsa.py >"$WORK_DIR/tsa.log" 2>&1 &
+    TSA_PID=$!
 
-# 5.1 Sign the document using sign.py against the isolated live TSA
-log_info "Generating detached CMS signature and requesting DID timestamp token..."
-SIGN_PASS=true
-if "$PY" "${SCRIPT_DIR}/sigblock/sign.py" "$TEST_DOC" -o "$TEST_SIG"; then
-    log_success "Document signed and verified by requester. Signature saved to ${TEST_SIG}."
-else
-    log_error "Signing application failed!"
-    SIGN_PASS=false
-fi
+    if ! wait_for_services || ! services_running; then
+        cat "$WORK_DIR/ledger.log" "$WORK_DIR/tsa.log" >&2
+        return 1
+    fi
+}
 
-# 5.2 Validate with verify.py (All 8 specification steps)
-log_info "Executing 8-step verification against the isolated ledger..."
-VERIFY_PASS=true
-VERIFY_OUTPUT=$("$PY" "${SCRIPT_DIR}/sigblock/verify.py" "$TEST_DOC" "$TEST_SIG" 2>&1) || VERIFY_PASS=false
-echo "$VERIFY_OUTPUT"
+verify_document() {
+    local report="$WORK_DIR/verification.log"
+    "$PYTHON" sigblock/verify.py "$DOCUMENT" "$SIGNATURE" | tee "$report" || return 1
+    grep -Fxq 'RESULT: VALID' "$report" || return 1
+    local step
+    for step in {1..8}; do
+        grep -Fq "[$step] OK" "$report" || return 1
+    done
+}
 
-if [ "$VERIFY_PASS" = true ] && echo "$VERIFY_OUTPUT" | grep -q "RESULTADO: VÁLIDO"; then
-    log_success "All 8 verification steps completed successfully: Signature, Token, DID, and Ledger evidence validated."
-else
-    log_error "Signature validation pipeline failed!"
-    VERIFY_PASS=false
-fi
+check_tampered_document() {
+    local modified="$WORK_DIR/modified.txt" report
+    cp "$DOCUMENT" "$modified" || return 1
+    echo "Unexpected change" >>"$modified" || return 1
+    report=$("$PYTHON" sigblock/verify.py "$modified" "$SIGNATURE" 2>&1)
+    local status=$?
+    printf '%s\n' "$report"
+    [[ $status == 1 && "$report" == *"[1] FAIL"* && "$report" == *"RESULT: INVALID"* ]]
+}
 
-if [ "$SIGN_PASS" = false ] || [ "$VERIFY_PASS" = false ]; then
-    OVERALL_SUCCESS=false
-    FAILED_STEPS+=("End-to-End Signature & Verification Workflow")
-fi
-
-# ------------------------------------------------------------------------------
-# Step 6: Security, Adversary & Negative Attack Validations
-# ------------------------------------------------------------------------------
-print_header "Step 6: Security, Adversary & Negative Attack Validations"
-
-# 6.1 Tampered Document Attack (Must fail step 1)
-log_info "Testing Defense 6.1: Tampered Document Content Detection..."
-TAMPERED_DOC="${TEST_TMP_DIR}/tampered_contract.txt"
-cp "$TEST_DOC" "$TAMPERED_DOC"
-echo "ADULTERACAO MALICIOSA" >> "$TAMPERED_DOC"
-
-TAMPER_REP=$("$PY" "${SCRIPT_DIR}/sigblock/verify.py" "$TAMPERED_DOC" "$TEST_SIG" 2>&1 || true)
-if echo "$TAMPER_REP" | grep -q "\[1\] FALHA" && echo "$TAMPER_REP" | grep -q "RESULTADO: INVÁLIDO"; then
-    log_success "Tampered Document Attack detected: Step 1 failed as expected."
-else
-    log_error "Tampered Document Attack was NOT caught by Step 1!"
-    echo "$TAMPER_REP"
-    OVERALL_SUCCESS=false
-    FAILED_STEPS+=("Defense: Tampered Document Detection")
-fi
-
-# 6.2 Tampered Signature Bytes Attack
-log_info "Testing Defense 6.2: Tampered Signature Bytes Detection..."
-TAMPER_SIG_PASS=true
-"$PY" - <<PYEOF || TAMPER_SIG_PASS=false
+check_tampered_signature() {
+    project_python "$DOCUMENT" "$SIGNATURE" <<'PYTHON'
 import sys
-sys.path.insert(0, "${SCRIPT_DIR}/sigblock")
+from pathlib import Path
+
 from asn1crypto import cms
+
 import verify
 
-p7s = bytearray(open("${TEST_SIG}", "rb").read())
-ci = cms.ContentInfo.load(bytes(p7s))
-sig = ci["content"]["signer_infos"][0]["signature"].contents
-p7s_bad = bytes(p7s).replace(sig, sig[:-1] + bytes([sig[-1] ^ 1]))
-rep = verify.verify(open("${TEST_DOC}", "rb").read(), p7s_bad, quiet=True)
-if rep.valid or rep.state(1) != "FALHA":
-    sys.exit(1)
-PYEOF
+document, signature = map(Path, sys.argv[1:])
+data = signature.read_bytes()
+signer = cms.ContentInfo.load(data)["content"]["signer_infos"][0]
+value = signer["signature"].contents
+modified = data.replace(value, value[:-1] + bytes([value[-1] ^ 1]), 1)
+report = verify.verify(document.read_bytes(), modified, quiet=True)
+if report.valid or report.state(1) != "FAIL":
+    raise SystemExit("Expected signature verification to fail at step 1.")
+PYTHON
+}
 
-if [ "$TAMPER_SIG_PASS" = true ]; then
-    log_success "Tampered Signature Bytes detected: Cryptographic signature verification failed."
-else
-    log_error "Tampered Signature Bytes were NOT detected!"
-    OVERALL_SUCCESS=false
-    FAILED_STEPS+=("Defense: Tampered Signature Bytes Detection")
-fi
-
-# 6.3 Tampered Ledger Chain Attack (Ledger fails startup integrity check)
-log_info "Testing Defense 6.3: Corrupted Ledger Hash-Chain Detection..."
-TAMPERED_CHAIN="${TEST_TMP_DIR}/tampered_chain.jsonl"
-"$PY" - <<PYEOF
+check_tampered_ledger() {
+    # Bound the runtime in case the ledger unexpectedly accepts the modified chain.
+    project_python "$WORK_DIR/modified.jsonl" <<'PYTHON'
 import json
-lines = open("${TEST_LEDGER_DATA}").read().splitlines()
-if lines:
-    b = json.loads(lines[0])
-    b["document"]["tsa"] = "Malicious Forged TSA"
-    lines[0] = json.dumps(b)
-open("${TAMPERED_CHAIN}", "w").write("\n".join(lines) + "\n")
-PYEOF
-
-LEDGER_TAMPER_OUTPUT=$(SIGBLOCK_LEDGER_DATA="${TAMPERED_CHAIN}" SIGBLOCK_LEDGER_PORT="${TEST_LEDGER_ALT_PORT}" \
-    "$PY" "${SCRIPT_DIR}/sigblock/ledger.py" 2>&1 || true)
-
-if echo "$LEDGER_TAMPER_OUTPUT" | grep -q "ledger corrompido"; then
-    log_success "Corrupted Ledger Hash-Chain prevented: Ledger refused to start with tampered block."
-else
-    log_error "Corrupted Ledger Hash-Chain was not blocked on startup! Output: ${LEDGER_TAMPER_OUTPUT}"
-    OVERALL_SUCCESS=false
-    FAILED_STEPS+=("Defense: Corrupted Ledger Chain Detection")
-fi
-
-# 6.4 Unauthorized Ledger Registration Defense (mTLS enforcement)
-log_info "Testing Defense 6.4: Unauthorized Ledger Registration without Client Certificate..."
-UNAUTH_CODE=$(curl -s -o /dev/null -w "%{http_code}" --cacert "${TEST_PKI_DIR}/ca.pem" \
-    -X POST -H 'Content-Type: application/json' -d '{"tsa":"Rogue TSA"}' \
-    "${TEST_LEDGER_URL}/did")
-
-if [ "$UNAUTH_CODE" -eq 401 ]; then
-    log_success "mTLS Enforcement active: Ledger rejected unauthenticated registration (HTTP 401)."
-else
-    log_error "mTLS check failed! Expected HTTP 401, got HTTP ${UNAUTH_CODE}"
-    OVERALL_SUCCESS=false
-    FAILED_STEPS+=("Defense: Ledger Registration mTLS Enforcement")
-fi
-
-# 6.5 Invalid DID Method Rejection
-log_info "Testing Defense 6.5: Unsupported DID Method Rejection by TSA..."
-INVALID_METHOD_PASS=false
-if "$PY" "${SCRIPT_DIR}/sigblock/sign.py" "$TEST_DOC" --did-method "did:web" -o "${TEST_TMP_DIR}/x.p7s" 2>&1 | grep -q "método DID não suportado"; then
-    INVALID_METHOD_PASS=true
-fi
-
-if [ "$INVALID_METHOD_PASS" = true ]; then
-    log_success "Unsupported DID Method correctly rejected by TSA (RFC 3161 rejection)."
-else
-    log_error "TSA failed to reject unsupported DID method 'did:web'!"
-    OVERALL_SUCCESS=false
-    FAILED_STEPS+=("Defense: Unsupported DID Method Rejection")
-fi
-
-# 6.6 Nonce Replay Attack Prevention
-log_info "Testing Defense 6.6: TSA Nonce Replay Prevention..."
-REPLAY_PASS=true
-"$PY" - <<PYEOF || REPLAY_PASS=false
+import os
+import subprocess
 import sys
-sys.path.insert(0, "${SCRIPT_DIR}/sigblock")
+from pathlib import Path
+
+from common import LEDGER_DATA
+
+modified = Path(sys.argv[1])
+lines = LEDGER_DATA.read_text().splitlines()
+block = json.loads(lines[0])
+block["document"]["tsa"] = "Modified TSA"
+lines[0] = json.dumps(block)
+modified.write_text("\n".join(lines) + "\n")
+
+result = subprocess.run(
+    [sys.executable, "sigblock/ledger.py"],
+    env=dict(os.environ, SIGBLOCK_LEDGER_DATA=str(modified), SIGBLOCK_LEDGER_PORT="28445"),
+    capture_output=True, text=True, timeout=5,
+)
+if not result.returncode or "corrupt ledger" not in result.stderr:
+    raise SystemExit(f"Expected the ledger to reject the modified chain: {result.stderr}")
+PYTHON
+}
+
+check_registration_without_certificate() {
+    project_python <<'PYTHON'
+import requests
+
+from common import LEDGER_URL, PKI_DIR
+
+response = requests.post(
+    f"{LEDGER_URL}/did", json={"tsa": "Unregistered TSA"},
+    verify=str(PKI_DIR / "ca.pem"), timeout=5,
+)
+if response.status_code != 401:
+    raise SystemExit(f"Expected HTTP 401, got {response.status_code}.")
+PYTHON
+}
+
+check_unsupported_method() {
+    local output
+    output=$("$PYTHON" sigblock/sign.py "$DOCUMENT" --did-method did:web -o "$WORK_DIR/invalid.p7s" 2>&1)
+    local status=$?
+    printf '%s\n' "$output"
+    [[ $status == 1 && "$output" == *"unsupported DID method"* ]]
+}
+
+check_nonce_reuse() {
+    project_python <<'PYTHON'
 import sign
-req = sign.build_request(b"fixed_sig_payload", nonce=987654321)
-sign.post_request(req, "${TEST_TSA_URL}", "${TEST_PKI_DIR}/ca.pem")
+from common import TSA_URL
+
+request = sign.build_request(b"sample signature", nonce=987654321)
+sign.post_request(request, TSA_URL)
 try:
-    sign.post_request(req, "${TEST_TSA_URL}", "${TEST_PKI_DIR}/ca.pem")
-    sys.exit(1) # Should not reach here
-except sign.TsaRefused as e:
-    if "replay" not in str(e).lower() and "nonce" not in str(e).lower():
-        sys.exit(1)
-PYEOF
+    sign.post_request(request, TSA_URL)
+except sign.TsaRefused as error:
+    if "duplicate nonce" not in str(error):
+        raise
+else:
+    raise SystemExit("The TSA accepted a duplicate nonce.")
+PYTHON
+}
 
-if [ "$REPLAY_PASS" = true ]; then
-    log_success "TSA Anti-Replay active: Duplicate nonce request was rejected."
-else
-    log_error "TSA failed to reject replayed nonce request!"
-    OVERALL_SUCCESS=false
-    FAILED_STEPS+=("Defense: TSA Nonce Replay Prevention")
-fi
+extract_token() {
+    local output
+    output=$("$PYTHON" sigblock/extract_token.py "$SIGNATURE" "$TOKEN") || return 1
+    printf '%s\n' "$output"
+    IMPRINT=$(sed -n 's/^imprint [a-z0-9]*: //p' <<<"$output")
+    [[ -s "$TOKEN" && -n "$IMPRINT" ]]
+}
 
-# ------------------------------------------------------------------------------
-# Step 7: Standards Conformance & OpenSSL Interoperability
-# ------------------------------------------------------------------------------
-print_header "Step 7: Standards Conformance & OpenSSL Interoperability"
+check_did_extension() {
+    openssl ts -reply -in "$TOKEN" -token_in -text |
+        grep -F -A 1 '1.3.6.1.4.1.99999.2.2:'
+}
 
-# 7.1 Verify detached CMS signature using standard OpenSSL
-log_info "Verifying CMS signature using 'openssl cms -verify'..."
-if openssl cms -verify -binary -inform DER -in "$TEST_SIG" -content "$TEST_DOC" \
-    -CAfile "${TEST_PKI_DIR}/ca.pem" -purpose any -out /dev/null 2>/dev/null; then
-    log_success "OpenSSL CMS verification: Signature valid according to RFC 5652."
-else
-    log_error "OpenSSL CMS verification failed!"
-    OVERALL_SUCCESS=false
-    FAILED_STEPS+=("OpenSSL CMS Interoperability")
-fi
+heading "1. Check tools and dependencies"
+require_setup "Python" "$PYTHON" --version
+require_setup "OpenSSL" openssl version
+require_setup "Python packages" "$PYTHON" -c 'import asn1crypto, cryptography, requests'
 
-# 7.2 Extract timestamp token and verify custom DID extension with OpenSSL
-log_info "Extracting RFC 3161 timestamp token with extract_token.py..."
-EXTRACTED_TOK="${TEST_TMP_DIR}/token.der"
-DIGEST_OUTPUT=$("$PY" "${SCRIPT_DIR}/sigblock/extract_token.py" "$TEST_SIG" "$EXTRACTED_TOK" 2>&1)
-IMPRINT=$(echo "$DIGEST_OUTPUT" | sed -n 's/^imprint [a-z0-9]*: //p')
+heading "2. Create the test PKI"
+require_setup "Generate test certificates" "$PYTHON" sigblock/pki.py --force
+require_setup "Certificate files and TSA key usages" check_certificates
 
-if [ -f "$EXTRACTED_TOK" ] && [ -n "$IMPRINT" ]; then
-    log_success "Timestamp token extracted. Message imprint: ${IMPRINT}"
-else
-    log_error "Failed to extract timestamp token!"
-    OVERALL_SUCCESS=false
-    FAILED_STEPS+=("Timestamp Token Extraction")
-fi
+heading "3. Run unit and integration tests"
+check "Python test suite" "$PYTHON" -m unittest discover -s tests -v
 
-log_info "Parsing RFC 3161 token using 'openssl ts -reply -text'..."
-TS_TEXT=$(openssl ts -reply -in "$EXTRACTED_TOK" -token_in -text 2>/dev/null || true)
-if echo "$TS_TEXT" | grep -q "1.3.6.1.4.1.99999.2.2"; then
-    DID_VALUE=$(echo "$TS_TEXT" | grep -A 1 "1.3.6.1.4.1.99999.2.2" | tail -1 | tr -d ' .#')
-    log_success "RFC 3161 Token contains custom DID extension (1.3.6.1.4.1.99999.2.2): ${DID_VALUE}"
-else
-    log_error "Custom DID extension (1.3.6.1.4.1.99999.2.2) not found in timestamp token!"
-    OVERALL_SUCCESS=false
-    FAILED_STEPS+=("OpenSSL RFC 3161 Extension Inspection")
-fi
+heading "4. Start isolated HTTPS services"
+require_setup "Ledger on $SIGBLOCK_LEDGER_PORT and TSA on $SIGBLOCK_TSA_PORT" start_services
 
-log_info "Verifying RFC 3161 timestamp signature using 'openssl ts -verify'..."
-if openssl ts -verify -in "$EXTRACTED_TOK" -token_in -digest "$IMPRINT" \
-    -CAfile "${TEST_PKI_DIR}/ca.pem" 2>/dev/null | grep -q "Verification: OK"; then
-    log_success "OpenSSL Timestamp verification: Token signature and message imprint verified."
-else
-    log_error "OpenSSL Timestamp verification failed!"
-    OVERALL_SUCCESS=false
-    FAILED_STEPS+=("OpenSSL RFC 3161 Token Verification")
-fi
+heading "5. Sign and verify a document"
+printf 'Sample contract\n' >"$DOCUMENT"
+check "Sign the document" "$PYTHON" sigblock/sign.py "$DOCUMENT" -o "$SIGNATURE"
+check "Verify all eight steps" verify_document
 
-# ------------------------------------------------------------------------------
-# Final Summary Banner & CI Exit Code
-# ------------------------------------------------------------------------------
-echo -e "\n${YELLOW}====================================================${NC}"
-if [ "$OVERALL_SUCCESS" = true ]; then
-    log_success "${BOLD}ALL TESTS AND VALIDATIONS PASSED SUCCESSFULLY!${NC}"
-    echo -e "${YELLOW}====================================================${NC}\n"
-    exit 0
-else
-    log_error "${BOLD}TEST SUITE FAILED! The following ${#FAILED_STEPS[@]} step(s) encountered failures:${NC}"
-    for step in "${FAILED_STEPS[@]}"; do
-        echo -e "  ${RED}- $step${NC}"
-    done
-    echo -e "${YELLOW}====================================================${NC}\n"
-    exit 1
-fi
+heading "6. Check expected rejections"
+check "Modified document" check_tampered_document
+check "Modified signature" check_tampered_signature
+check "Modified ledger" check_tampered_ledger
+check "Registration without a client certificate" check_registration_without_certificate
+check "Unsupported DID method" check_unsupported_method
+check "Duplicate nonce" check_nonce_reuse
+
+heading "7. Cross-check with OpenSSL"
+check "Detached CMS signature" openssl cms -verify -binary -inform DER \
+    -in "$SIGNATURE" -content "$DOCUMENT" -CAfile "$CA_CERT" -purpose any -out /dev/null
+check "Extract timestamp token" extract_token
+check "DID extension" check_did_extension
+check "Timestamp signature" openssl ts -verify -in "$TOKEN" -token_in \
+    -digest "$IMPRINT" -CAfile "$CA_CERT"
+
+finish

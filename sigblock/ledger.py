@@ -1,20 +1,20 @@
-"""Ledger minimalista (append-only, encadeado por hash, persistente) servido por HTTPS.
+"""
+Serve a persistent, append-only ledger of hash-linked blocks over HTTPS.
 
-POST /did        corpo: documento DID (JSON), exige certificado de cliente TLS (mTLS) emitido pela CA
+POST /did        Register a JSON DID document using mTLS.
                  -> {"did": "did:project_ledger:<id>", "registered": "..."}
 GET  /did/<did>  -> {"document": {...}, "registrationDate": "...", "registrant": {...},
                      "blockIndex": n, "blockHash": "..."}
-GET  /chain      -> cadeia completa (permite ao verificador fazer o passo 8)
+GET  /chain      Return the full chain for verification in step 8.
 
-Autenticação: o servidor autentica-se sempre (TLS); quem regista tem de apresentar um certificado de
-cliente da CA (EKU clientAuth). O ledger grava no bloco quem registou (`registrant`: CN e SHA-256 do
-certificado), e esse campo entra no hash do bloco. As leituras são públicas.
+Reads are public. Registration requires a CA-issued TLS client certificate
+with the clientAuth EKU. The block hash covers the registrant's common name
+and certificate SHA-256 fingerprint.
 
-Persistência: um bloco JSON por linha em LEDGER_DATA (só se acrescenta). No arranque a cadeia
-é revalidada; se estiver corrompida o ledger recusa-se a arrancar.
-
-Código importado: apenas biblioteca standard (http.server, ssl, hashlib, json). Sem terceiros.
+LEDGER_DATA stores one JSON block per line. The ledger refuses to start if
+the stored chain fails validation. Only the Python standard library is used.
 """
+
 import datetime as dt
 import hashlib
 import json
@@ -37,17 +37,44 @@ def block_hash(b: dict) -> str:
     return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def check_chain(chain: list) -> bool:
-    prev = GENESIS
+TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def parse_time(s: str) -> dt.datetime:
+    return dt.datetime.strptime(s, TIME_FORMAT).replace(tzinfo=dt.timezone.utc)
+
+
+def check_chain(chain) -> bool:
+    """
+    Check consecutive indices, hash links, block hashes and nondecreasing timestamps.
+
+    The ledger checks local data at startup. The verifier applies the same checks
+    to the chain returned by GET /chain in step 8.
+    """
+    if not isinstance(chain, list):
+        return False
+    prev, prev_t = GENESIS, None
     for i, b in enumerate(chain):
+        if not isinstance(b, dict):
+            return False
         if b.get("index") != i or b.get("prevHash") != prev or b.get("hash") != block_hash(b):
             return False
-        prev = b["hash"]
+        try:
+            t = parse_time(b.get("timestamp"))
+        except (TypeError, ValueError):
+            return False
+        if prev_t is not None and t < prev_t:
+            return False
+        prev, prev_t = b["hash"], t
     return True
 
 
 def now() -> str:
-    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return dt.datetime.now(dt.timezone.utc).strftime(TIME_FORMAT)
+
+
+class ClockRollbackError(Exception):
+    """The Ledger clock is behind the last recorded block."""
 
 
 class Ledger:
@@ -57,20 +84,26 @@ class Ledger:
         self.chain: list[dict] = []
         self.by_id: dict[str, dict] = {}
         if self.path and self.path.exists():
-            for line in self.path.read_text().splitlines():
-                if line.strip():
-                    self.chain.append(json.loads(line))
-            if not check_chain(self.chain):
-                raise SystemExit(f"ledger corrompido: {self.path} não passa a verificação da cadeia")
+            try:
+                self.chain = [json.loads(line) for line in self.path.read_text().splitlines() if line.strip()]
+            except ValueError as e:  # Invalid JSON or non-UTF-8 input.
+                raise SystemExit(f"corrupt ledger: {self.path} is not valid JSON ({e})")
+            if not check_chain(self.chain) or not all(isinstance(b.get("id"), str) for b in self.chain):
+                raise SystemExit(f"corrupt ledger: {self.path} failed chain verification")
             self.by_id = {b["id"]: b for b in self.chain}
 
     def register(self, doc: dict, registrant: dict | None = None) -> dict:
         with self.lock:
+            timestamp = now()
+            if self.chain and parse_time(timestamp) < parse_time(self.chain[-1]["timestamp"]):
+                raise ClockRollbackError("Ledger clock is behind the last block; retry later")
             ident = secrets.token_hex(8)
+            while ident in self.by_id:  # Retry on a 64-bit identifier collision.
+                ident = secrets.token_hex(8)
             did = f"{DID_METHOD}:{ident}"
-            doc = dict(doc, id=did)  # o ledger impõe o id (a TSA não escolhe o identificador)
+            doc = dict(doc, id=did)  # Only the ledger assigns the DID.
             prev = self.chain[-1]["hash"] if self.chain else GENESIS
-            b = {"index": len(self.chain), "timestamp": now(), "id": ident, "document": doc,
+            b = {"index": len(self.chain), "timestamp": timestamp, "id": ident, "document": doc,
                  "registrant": registrant, "prevHash": prev}
             b["hash"] = block_hash(b)
             if self.path:
@@ -91,7 +124,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers(); self.wfile.write(data)
 
     def _registrant(self) -> dict | None:
-        """CN e hash do certificado de cliente já validado pelo TLS (None se não houver)."""
+        """Return the authenticated client's CN and certificate hash, or None if absent."""
         peer = self.connection.getpeercert()
         if not peer:
             return None
@@ -104,16 +137,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, {"error": "not found"})
         registrant = self._registrant()
         if registrant is None:
-            return self._send(401, {"error": "registo exige certificado de cliente TLS (mTLS) da CA"})
+            return self._send(401, {"error": "registration requires a CA-issued TLS client certificate (mTLS)"})
         try:
             n = int(self.headers.get("Content-Length", 0))
             if n > MAX_BODY:
-                return self._send(413, {"error": "documento demasiado grande"})
+                return self._send(413, {"error": "document too large"})
             doc = json.loads(self.rfile.read(n))
             assert isinstance(doc, dict)
         except Exception:
-            return self._send(400, {"error": "documento JSON inválido"})
-        b = self.server.ledger.register(doc, registrant)
+            return self._send(400, {"error": "invalid JSON document"})
+        try:
+            b = self.server.ledger.register(doc, registrant)
+        except ClockRollbackError as exc:
+            return self._send(503, {"error": str(exc)})
         self._send(201, {"did": b["document"]["id"], "registered": b["timestamp"]})
 
     def do_GET(self):
@@ -122,9 +158,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, led.chain)
         prefix = "/did/"
         if self.path.startswith(prefix):
-            ref = self.path[len(prefix):]          # aceita o DID completo ou só o identificador
+            ref = self.path[len(prefix):]  # Accept a full DID or a bare identifier.
             if ":" in ref and not ref.startswith(DID_METHOD + ":"):
-                return self._send(404, {"error": "método DID não servido por este ledger"})
+                return self._send(404, {"error": "DID method not served by this ledger"})
             b = led.by_id.get(ref.rsplit(":", 1)[-1])
             if b:
                 return self._send(200, {"document": b["document"], "registrationDate": b["timestamp"],
@@ -140,8 +176,8 @@ def make_server(ledger: Ledger, port=LEDGER_PORT, pki_dir=PKI_DIR, quiet=False) 
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(pki_dir / "ledger.pem", pki_dir / "ledger.key")
-    # mTLS opcional ao nível do TLS (as leituras são públicas); o POST recusa quem não apresentar certificado.
-    # Um certificado apresentado tem de validar contra a CA e ter EKU clientAuth, senão o handshake falha.
+    # Public reads need no client certificate. POST requires one.
+    # TLS validates any certificate presented against the CA for clientAuth.
     ctx.load_verify_locations(pki_dir / "ca.pem")
     ctx.verify_mode = ssl.CERT_OPTIONAL
     handler = Handler
@@ -156,7 +192,7 @@ def make_server(ledger: Ledger, port=LEDGER_PORT, pki_dir=PKI_DIR, quiet=False) 
 def main():
     led = Ledger(LEDGER_DATA)
     srv = make_server(led)
-    print(f"[ledger] https://localhost:{srv.server_port}  ({len(led.chain)} blocos em {LEDGER_DATA})", flush=True)
+    print(f"[ledger] https://localhost:{srv.server_port}  ({len(led.chain)} blocks in {LEDGER_DATA})", flush=True)
     srv.serve_forever()
 
 

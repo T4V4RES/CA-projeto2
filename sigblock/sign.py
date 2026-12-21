@@ -1,14 +1,16 @@
-"""Aplicação de assinatura: CMS destacado + selo temporal da TSA personalizada (signature-time-stamp).
-
-uso: sign.py FICHEIRO [-o FICHEIRO.p7s] [--tsa URL] [--did-method did:...]
-
-Antes de anexar o token, o cliente confirma (RFC 3161 §2.4.2) que a resposta corresponde ao pedido
-(nonce e message imprint), que a TSA o assinou com um certificado da CA com EKU timeStamping e que
-traz a extensão com um DID do método pedido.
-
-Código importado (bibliotecas, não copiado): asn1crypto (cms/tsp/core), requests, cryptography
-(X.509; RSA via cmsutil).
 """
+Create a detached CMS signature with a timestamp from the project TSA.
+
+Usage: sign.py FILE [-o FILE.p7s] [--tsa URL] [--did-method did:...]
+
+Before attaching the token, check the nonce and message imprint against the
+request, verify the TSA signature and timeStamping certificate, and require
+the requested DID method. Reject unknown critical extensions (RFC 3161 §2.4.2).
+
+Dependencies: asn1crypto for CMS/TSP, requests for HTTPS and cryptography
+for X.509 and RSA via cmsutil.
+"""
+
 import argparse
 import datetime as dt
 import os
@@ -20,7 +22,8 @@ from cryptography import x509
 from cryptography.x509.oid import ExtendedKeyUsageOID
 
 import cmsutil
-from common import DID_METHOD, OID_EXT_DID_EVIDENCE, OID_EXT_DID_METHOD, PKI_DIR, TSA_URL, digest
+from common import (DID_METHOD, KNOWN_TOKEN_EXTENSIONS, OID_EXT_DID_EVIDENCE, OID_EXT_DID_METHOD, PKI_DIR, TSA_URL,
+                    digest)
 
 
 class TsaRefused(RuntimeError):
@@ -33,27 +36,33 @@ def build_request(sig_value: bytes, alg="sha256", method=DID_METHOD, nonce=None)
         "message_imprint": {"hash_algorithm": {"algorithm": alg}, "hashed_message": digest(alg, sig_value)},
         "nonce": int.from_bytes(os.urandom(8), "big") if nonce is None else nonce,
         "cert_req": True,
-        # Extensão do pedido: indica o método DID desejado para a evidência
+        # Tell the TSA which DID method to use for the evidence.
         "extensions": [{"extn_id": OID_EXT_DID_METHOD, "critical": False,
                         "extn_value": core.UTF8String(method).dump()}],
     })
 
 
 def check_token(tst: cms.ContentInfo, req: tsp.TimeStampReq, ca_pem):
-    """Validação do token pelo requerente; levanta TsaRefused se algo não bater."""
-    sd = tst["content"]
-    tst_der = sd["encap_content_info"]["content"].contents
-    info = tsp.TSTInfo.load(tst_der)
+    """Check the token against the request and raise TsaRefused on a mismatch."""
+    try:
+        sd = tst["content"]
+        tst_der = sd["encap_content_info"]["content"].contents
+        info = tsp.TSTInfo.load(tst_der); info.native
+    except Exception as e:
+        raise TsaRefused(f"cannot decode TSA token ({str(e) or type(e).__name__})")
     if info["nonce"].native != req["nonce"].native:
-        raise TsaRefused("nonce da resposta não corresponde ao pedido")
+        raise TsaRefused("response nonce does not match the request")
     a, b = info["message_imprint"], req["message_imprint"]
     if (a["hash_algorithm"]["algorithm"].native != b["hash_algorithm"]["algorithm"].native
             or a["hashed_message"].native != b["hashed_message"].native):
-        raise TsaRefused("message imprint da resposta não corresponde ao pedido")
+        raise TsaRefused("response message imprint does not match the request")
+    unknown = cmsutil.unknown_critical_extensions(info["extensions"], KNOWN_TOKEN_EXTENSIONS)
+    if unknown:
+        raise TsaRefused(f"token contains an unknown critical extension: {', '.join(unknown)}")
     method = cmsutil.utf8_extension(req["extensions"], OID_EXT_DID_METHOD) or DID_METHOD
     did = cmsutil.utf8_extension(info["extensions"], OID_EXT_DID_EVIDENCE)
     if not did or not did.startswith(method + ":"):
-        raise TsaRefused(f"token sem DID do método pedido ({did})")
+        raise TsaRefused(f"token lacks a DID for the requested method ({did})")
     try:
         si = sd["signer_infos"][0]
         cert = cmsutil.find_cert(sd["certificates"], si["sid"])
@@ -61,21 +70,43 @@ def check_token(tst: cms.ContentInfo, req: tsp.TimeStampReq, ca_pem):
         ca = x509.load_pem_x509_certificate(Path(ca_pem).read_bytes())
         cmsutil.check_cert(ca, cert, info["gen_time"].native, ExtendedKeyUsageOID.TIME_STAMPING)
     except Exception as e:
-        raise TsaRefused(f"token da TSA não validou: {str(e) or type(e).__name__}")
+        raise TsaRefused(f"TSA token validation failed: {str(e) or type(e).__name__}")
 
 
 def post_request(req: tsp.TimeStampReq, tsa_url: str, ca_pem=PKI_DIR / "ca.pem", strict=True) -> cms.ContentInfo:
-    r = requests.post(tsa_url, data=req.dump(), headers={"Content-Type": "application/timestamp-query"},
-                      verify=str(ca_pem), timeout=15)
-    resp = cmsutil.TimeStampResp.load(r.content)
-    if resp["status"]["status"].native not in ("granted", "granted_with_mods"):
-        motivo = "; ".join(resp["status"]["status_string"].native or [])
-        raise TsaRefused(f"TSA recusou ({resp['status']['status'].native}): {motivo}")
+    """
+    Request a timestamp and return the token.
+
+    Report transport, decoding, rejection and validation errors as TsaRefused.
+    """
+    try:
+        r = requests.post(tsa_url, data=req.dump(), headers={"Content-Type": "application/timestamp-query"},
+                          verify=str(ca_pem), timeout=15)
+    except requests.RequestException as e:
+        raise TsaRefused(f"TSA {tsa_url} unreachable or not authenticated ({type(e).__name__})")
+    if r.status_code != 200:
+        raise TsaRefused(f"TSA {tsa_url} returned HTTP {r.status_code}")
+    try:
+        resp = cmsutil.TimeStampResp.load(r.content)
+        status = resp["status"]["status"].native
+        reason = "; ".join(resp["status"]["status_string"].native or [])
+    except Exception as e:
+        raise TsaRefused(f"TSA response is not a valid TimeStampResp ({str(e) or type(e).__name__})")
+    if status not in ("granted", "granted_with_mods"):
+        raise TsaRefused(f"TSA rejected the request ({status}): {reason}")
     tst = resp["time_stamp_token"]
+    if isinstance(tst, core.Void):  # The optional token is absent.
+        raise TsaRefused("TSA granted the request without a token")
     if strict:
         check_token(tst, req, ca_pem)
-    elif tst["content"]["encap_content_info"]["content"].parsed["nonce"].native != req["nonce"].native:
-        raise TsaRefused("nonce da resposta não corresponde ao pedido")   # anti-replay, sempre
+    else:
+        try:
+            nonce = tst["content"]["encap_content_info"]["content"].parsed["nonce"].native
+        except Exception as e:
+            raise TsaRefused(f"cannot decode TSA token ({str(e) or type(e).__name__})")
+        if nonce != req["nonce"].native:
+            # Always check the nonce.
+            raise TsaRefused("response nonce does not match the request")
     return tst
 
 
@@ -86,8 +117,12 @@ def request_timestamp(sig_value: bytes, tsa_url: str, alg="sha256", method=DID_M
 
 def sign_bytes(data: bytes, tsa_url=TSA_URL, method=DID_METHOD, pki_dir=PKI_DIR,
                strict_tsa=True, signing_time: dt.datetime | None = None) -> bytes:
-    """`strict_tsa=False` e `signing_time` só servem aos testes (simular um certificado da TSA que
-    deixou de validar e uma data de assinatura declarada incoerente)."""
+    """
+    Sign the document and timestamp the resulting signature value.
+
+    Tests override strict_tsa and signing_time to simulate an untrusted TSA
+    certificate or an inconsistent signing time.
+    """
     cert = cmsutil.load_cert(pki_dir / "signer.pem")
     key = cmsutil.load_key(pki_dir / "signer.key")
     when = signing_time or dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
@@ -99,29 +134,29 @@ def sign_bytes(data: bytes, tsa_url=TSA_URL, method=DID_METHOD, pki_dir=PKI_DIR,
     sd = cms.SignedData({
         "version": "v1",
         "digest_algorithms": [{"algorithm": "sha256"}],
-        "encap_content_info": {"content_type": "data"},   # destacada
+        "encap_content_info": {"content_type": "data"},  # Omit the detached content.
         "certificates": [cert],
         "signer_infos": [si],
     })
     base = cms.ContentInfo({"content_type": "signed_data", "content": sd}).dump()
-    # o token é acrescentado como bytes (ver cmsutil.set_unsigned_attrs)
+    # Preserve the original token encoding (see cmsutil.set_unsigned_attrs).
     return cmsutil.set_unsigned_attrs(base, cmsutil.timestamp_attribute_der(token.dump()))
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("file"); ap.add_argument("-o"); ap.add_argument("--tsa", default=TSA_URL)
-    ap.add_argument("--did-method", default=DID_METHOD, help="método DID pedido à TSA (extensão do pedido)")
+    ap.add_argument("--did-method", default=DID_METHOD, help="DID method to request from the TSA (request extension)")
     a = ap.parse_args()
     try:
-        der = sign_bytes(open(a.file, "rb").read(), a.tsa, a.did_method)
+        der = sign_bytes(Path(a.file).read_bytes(), a.tsa, a.did_method)
     except TsaRefused as e:
         raise SystemExit(str(e))
     out = a.o or a.file + ".p7s"
-    open(out, "wb").write(der)
+    Path(out).write_bytes(der)
     tok = cms.ContentInfo.load(der)["content"]["signer_infos"][0]["unsigned_attrs"][0]["values"][0]
     info = tsp.TSTInfo.load(tok["content"]["encap_content_info"]["content"].contents)
-    print(f"assinatura escrita em {out}\n  token da TSA validado; DID da evidência: "
+    print(f"Signature written to {out}\n  TSA token validated; evidence DID: "
           f"{cmsutil.utf8_extension(info['extensions'], OID_EXT_DID_EVIDENCE)}")
 
 
