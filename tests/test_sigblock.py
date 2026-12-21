@@ -6,9 +6,10 @@ Run from the project root: .venv/bin/python -m unittest discover -s tests -v
 The suite starts local HTTPS services on ports in the 19xxx range and uses
 temporary PKIs. It covers the following scenarios:
     - Valid signatures, modified documents, swapped tokens and ESSCertIDv2.
-    - DID resolution, inconsistent evidence and registration time limits.
+    - DID resolution, inconsistent evidence and TSA serial persistence.
     - TLS trust, mTLS registration and TSA certificate handling.
     - Request paths, versions, nonces, extensions and timestamp policies.
+    - Registration boundaries before signing and during verification.
     - Block integrity, timestamp ordering, persistence and ID collisions.
     - Network failures, malformed responses and unreadable ledger data.
 
@@ -211,10 +212,6 @@ class Honest(unittest.TestCase):
         rep = run(DATA, stripped, LURL)
         self.assertEqual(rep.state(2), "FAIL")
 
-    def test_registration_window_enforced(self):
-        p7s = sign.sign_bytes(DATA, TURL, pki_dir=GOOD)
-        self.assertEqual(run(DATA, p7s, LURL, tolerance=-30).state(7), "FAIL")
-
     def test_incoherent_signing_time_fails_step7(self):
         # The signer claims a time one day before the timestamp. Step 1 still passes.
         yesterday = dt.datetime.now(dt.timezone.utc).replace(microsecond=0) - dt.timedelta(days=1)
@@ -231,6 +228,121 @@ class Honest(unittest.TestCase):
         rep = run(DATA, p7s, f"https://localhost:{BASE + 50}")
         self.assertEqual(rep.state(6), "OK"); self.assertEqual(rep.state(8), "OK")
         self.assertEqual(rep.state(7), "FAIL", rep.items)
+
+
+class TimestampRegistration(unittest.TestCase):
+    def setUp(self):
+        # Keep both clocks within the lifetime of the temporary certificates.
+        self.gen = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+        self.stamp = self.gen.strftime(ledger_mod.TIME_FORMAT)
+        clock = mock.patch.object(tsa_mod, "dt", timezone=dt.timezone)
+        self.addCleanup(clock.stop)
+        self.clock = clock.start().datetime
+        self.clock.now.return_value = self.gen
+        ledger_clock = mock.patch.object(ledger_mod, "now", return_value=self.stamp)
+        self.addCleanup(ledger_clock.stop)
+        self.ledger_clock = ledger_clock.start()
+
+    def test_verifier_registration_boundaries(self):
+        led, lurl, turl = start_stack(BASE + 82)
+        p7s = sign.sign_bytes(DATA, turl, pki_dir=GOOD, signing_time=self.gen)
+        block = led.chain[0]
+        # Exercise the default window, the local cap on legacy evidence and both stricter limits.
+        for policy, tolerance, cases in (
+            (5, 120, [(-1, "FAIL"), (0, "OK"), (1, "OK"), (5, "OK"), (6, "FAIL")]),
+            (120, 120, [(5, "OK"), (6, "FAIL")]),
+            (2, 120, [(2, "OK"), (3, "FAIL")]),
+            (5, 2, [(2, "OK"), (3, "FAIL")]),
+        ):
+            block["document"]["verificationPolicy"]["maxRegistrationDelaySeconds"] = policy
+            for delay, expected in cases:
+                with self.subTest(policy=policy, tolerance=tolerance, delay=delay):
+                    block["timestamp"] = shift(block["document"]["signatureDate"], delay)
+                    rehash_from(led.chain, 0)  # Keep the DID record and block consistent.
+                    rep = run(DATA, p7s, lurl, tolerance=tolerance)
+                    registration = [state for n, state, msg in rep.items
+                                    if n == 7 and msg.startswith("Ledger registration:")]
+                    self.assertEqual(registration, [expected], rep.items)
+                    # In particular, signingTime must not account for a step 7 failure.
+                    issues = [n for n, state, _ in rep.items if state != "OK"]
+                    self.assertEqual(issues, [7] if expected == "FAIL" else [], rep.items)
+                    self.assertEqual(rep.state(8), "OK", rep.items)
+
+    def test_tsa_accepts_registration_within_inclusive_limits(self):
+        _, lurl, turl = start_stack(BASE + 84)
+        for delay in (0, 1, 5):
+            with self.subTest(delay=delay):
+                self.ledger_clock.return_value = shift(self.stamp, delay)
+                p7s = sign.sign_bytes(DATA, turl, pki_dir=GOOD, signing_time=self.gen)
+                rep = run(DATA, p7s, lurl)
+                self.assertTrue(rep.valid, rep.items)
+                self.assertEqual(rep.state(7), "OK", rep.items)
+
+    def test_tsa_rejects_out_of_window_before_signing_and_allows_retry(self):
+        led, _, turl = start_stack(BASE + 86)
+        # On retry, advance the clock that was behind. Never roll back the Ledger.
+        for delay, retry_delay in ((-1, 0), (6, 6)):
+            with self.subTest(delay=delay):
+                req = sign.build_request(DATA)
+                self.ledger_clock.return_value = shift(self.stamp, delay)
+                with mock.patch.object(cmsutil, "signer_info", wraps=cmsutil.signer_info) as signer:
+                    with self.assertRaisesRegex(sign.TsaRefused, "outside the allowed window"):
+                        sign.post_request(req, turl, GOOD / "ca.pem")
+                    signer.assert_not_called()
+                first = led.chain[-1]
+                self.assertEqual(first["timestamp"], shift(self.stamp, delay))
+
+                self.ledger_clock.return_value = shift(self.stamp, retry_delay)
+                self.clock.now.return_value = self.gen + dt.timedelta(seconds=retry_delay)
+                sign.post_request(req, turl, GOOD / "ca.pem")
+                self.assertGreater(led.chain[-1]["document"]["serialNumber"], first["document"]["serialNumber"])
+
+    def test_tsa_requires_a_valid_registration_time(self):
+        srv, url = fake_server(BASE + 88)
+        issuer = tsa_mod.Tsa(GOOD, url)
+        req = sign.build_request(DATA)
+        record = {"did": "did:project_ledger:0123456789abcdef"}
+        for fields in ({}, {"registered": None}, {"registered": "yesterday"}):
+            with self.subTest(fields=fields):
+                srv.reply = (201, json.dumps({**record, **fields}).encode())
+                reply = cmsutil.TimeStampResp.load(issuer.handle(req.dump()))
+                self.assertEqual(reply["status"]["status"].native, "rejection")
+                self.assertEqual(reply["status"]["fail_info"].native, {"system_failure"})
+                self.assertIsInstance(reply["time_stamp_token"], core.Void)
+        record["registered"] = self.stamp
+        srv.reply = (201, json.dumps(record).encode())
+        reply = cmsutil.TimeStampResp.load(issuer.handle(req.dump()))
+        sign.check_token(reply["time_stamp_token"], req, GOOD / "ca.pem")
+
+    def test_serial_numbers_survive_restart_in_the_same_second(self):
+        led = ledger_mod.Ledger()
+        srv = serve(ledger_mod.make_server(led, 0, GOOD, quiet=True))
+        serials = []
+        for data in (b"first signature", b"second signature"):
+            issuer = tsa_mod.Tsa(GOOD, f"https://localhost:{srv.server_port}")
+            req = sign.build_request(data)
+            reply = cmsutil.TimeStampResp.load(issuer.handle(req.dump()))
+            token = reply["time_stamp_token"]
+            sign.check_token(token, req, GOOD / "ca.pem")
+            info = tsp.TSTInfo.load(token["content"]["encap_content_info"]["content"].contents)
+            self.assertEqual(info["gen_time"].native, self.gen)
+            serials.append(info["serial_number"].native)
+            self.assertEqual(serials[-1], led.chain[-1]["document"]["serialNumber"])
+        self.assertGreater(serials[1], serials[0])
+
+    def test_unavailable_serial_counter_stops_issuance_before_registration(self):
+        issuer = tsa_mod.Tsa(GOOD, LURL)
+        req = sign.build_request(DATA)
+        # Never modify the database shared by the test services.
+        missing = TMP / "missing-counter.sqlite3"
+        with mock.patch.object(issuer, "serial_db", missing), mock.patch.object(tsa_mod.requests, "post") as post:
+            reply = cmsutil.TimeStampResp.load(issuer.handle(req.dump()))
+            self.assertEqual(reply["status"]["fail_info"].native, {"system_failure"})
+            self.assertIsInstance(reply["time_stamp_token"], core.Void)
+            post.assert_not_called()
+            self.assertFalse(missing.exists())
+        reply = cmsutil.TimeStampResp.load(issuer.handle(req.dump()))
+        sign.check_token(reply["time_stamp_token"], req, GOOD / "ca.pem")
 
 
 class ForgedEvidence(unittest.TestCase):
