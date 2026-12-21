@@ -1,9 +1,8 @@
 """
 Issue RFC 3161-style timestamps that reference ledger evidence by DID.
 
-Decode the DER request, choose genTime and a serial number, then register
-the evidence over mTLS. Check the ledger's registration time before signing
-TSTInfo with the returned DID.
+Reserve a serial number in SQLite before registering evidence over mTLS.
+Check the ledger's registration time before signing TSTInfo with the returned DID.
 
 Dependencies: asn1crypto for ASN.1, cryptography for RSA via cmsutil and
 requests for the ledger HTTPS client.
@@ -11,8 +10,10 @@ requests for the ledger HTTPS client.
 
 import datetime as dt
 import hashlib
+import sqlite3
 import ssl
 import threading
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
@@ -24,6 +25,8 @@ from common import (DID_METHOD, EVIDENCE_TARGET, EVIDENCE_TYPE, HASHES, LEDGER_U
 from ledger import parse_time
 
 KNOWN_REQUEST_EXTENSIONS = {OID_EXT_DID_METHOD}
+# Start above the legacy Unix-seconds × 1,000 range, even for year 9999.
+SERIAL_BASE = 1 << 48
 
 
 def reject(info: str, bit="bad_request") -> bytes:
@@ -48,9 +51,29 @@ class Tsa:
         self.client = (str(cdir / "tsa-client.pem"), str(cdir / "tsa-client.key"))
         self.ledger_url = ledger_url
         self.mutate = mutate
-        self.serial = int(dt.datetime.now().timestamp()) * 1000
+        self.serial_db = pki_dir / "tsa-serial.sqlite3"
+        # Initialize only at startup. Never recreate a missing counter during issuance.
+        if not self.serial_db.exists():
+            with closing(sqlite3.connect(self.serial_db)) as db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("CREATE TABLE IF NOT EXISTS counter (id INTEGER PRIMARY KEY, value INTEGER NOT NULL)")
+                db.execute("INSERT OR IGNORE INTO counter VALUES (1, ?)", (SERIAL_BASE,))
+                db.commit()
         self.nonces: set[int] = set()
         self.lock = threading.Lock()
+
+    def _reserve_serial(self) -> int:
+        """Commit before contacting the ledger. Failed requests may leave gaps."""
+        uri = self.serial_db.resolve().as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            db.execute("PRAGMA synchronous = FULL")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE counter SET value = value + 1 WHERE id = 1")
+            row = db.execute("SELECT value FROM counter WHERE id = 1").fetchone()
+            if row is None or not isinstance(row[0], int) or row[0] <= SERIAL_BASE:
+                raise sqlite3.DatabaseError("invalid TSA serial counter")
+            db.commit()
+            return row[0]
 
     def evidence(self, mi, alg: str, gen: dt.datetime, serial: int) -> dict:
         """Describe the evidence, issuing TSA, ledger endpoint and validation policy."""
@@ -102,11 +125,15 @@ class Tsa:
 
         nonce = req["nonce"].native
         with self.lock:
+            if nonce in self.nonces:
+                return reject("duplicate nonce (replay)")
+            try:
+                serial = self._reserve_serial()
+            except (sqlite3.Error, OSError) as e:
+                print(f"[tsa] serial reservation failed: {e}", flush=True)
+                return reject("could not reserve a timestamp serial number", "system_failure")
             if nonce is not None:
-                if nonce in self.nonces:  # Do not timestamp the same nonce twice.
-                    return reject("duplicate nonce (replay)")
                 self.nonces.add(nonce)
-            self.serial += 1; serial = self.serial
         gen = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
         evidence = self.evidence(mi, alg, gen, serial)
         if self.mutate:

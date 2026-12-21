@@ -18,6 +18,8 @@ python3 -m venv .venv
 
 The demo uses a temporary ledger. Expect `RESULT: VALID` first, then four intentional rejections in steps 3–6. The demo finishes with OpenSSL checks and the Python tests.
 
+The TSA reserves each serial number in `pki/tsa-serial.sqlite3` before contacting the ledger. Failed requests may leave gaps. Keep this database with the TSA key across restarts. All processes using that identity must share the same database; deleting it or restoring an older copy can cause reuse.
+
 ## Verify the included signature
 
 Start the ledger in one terminal:
