@@ -158,7 +158,6 @@ class Tsa:
         tst = tsp.TSTInfo({
             "version": "v1", "policy": OID_TSA_POLICY, "message_imprint": mi,
             "serial_number": serial, "gen_time": gen,
-            "accuracy": {"seconds": 1},  # genTime has whole-second precision.
             **({"nonce": nonce} if nonce is not None else {}),
             "tsa": ax509.GeneralName({"directory_name": self.cert.subject}),
             "extensions": [{"extn_id": OID_EXT_DID_EVIDENCE, "critical": False,
