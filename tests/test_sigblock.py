@@ -478,6 +478,23 @@ class LedgerAttacks(unittest.TestCase):
                 self.assertEqual(rep.state(8), "FAIL", rep.items)
                 self.assertFalse(rep.valid)
 
+    def test_block_without_document_fails_step8(self):
+        led, lurl, turl = start_stack(BASE + 78)
+        p7s = sign.sign_bytes(DATA, turl, pki_dir=GOOD)
+        # Keep the DID response complete, but omit the document from the chain.
+        block = led.chain[-1]
+        record = copy.deepcopy(block)
+        led.by_id[block["id"]] = record
+        del block["document"]
+        rehash_from(led.chain, len(led.chain) - 1)
+        record["hash"] = block["hash"]
+        self.assertTrue(ledger_mod.check_chain(led.chain))
+
+        rep = run(DATA, p7s, lurl)
+        self.assertEqual(rep.state(7), "OK", rep.items)
+        self.assertEqual(rep.failed, [8], rep.items)
+        self.assertFalse(rep.valid)
+
     def test_unknown_did_fails_step6(self):
         p7s = sign.sign_bytes(DATA, TURL, pki_dir=GOOD)
         empty = ledger_mod.Ledger()

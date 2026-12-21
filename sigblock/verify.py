@@ -269,9 +269,9 @@ def _verify(rep, data, p7s, resolvers, tolerance, pki_dir):
     elif blk is None:
         rep.step(8, False, f"Invalid evidence block index: {i!r} (chain length: {n})")
     else:
-        rep.step(8, blk["hash"] == rec.get("blockHash") and blk.get("id") == ident
-                 and blk["document"] == doc and blk.get("registrant") == rec.get("registrant")
-                 and blk["timestamp"] == rec["registrationDate"],
+        rep.step(8, blk.get("hash") == rec.get("blockHash") and blk.get("id") == ident
+                 and blk.get("document") == doc and blk.get("registrant") == rec.get("registrant")
+                 and blk.get("timestamp") == rec.get("registrationDate"),
                  f"Block {i} matches the evidence",
                  failure=f"Block {i} does not match the evidence")
 
