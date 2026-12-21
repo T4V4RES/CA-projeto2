@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run every check and report all failures together for CI.
+# Stop on setup errors and report independent check failures together.
 set -uo pipefail
 
 cd "$(dirname "$0")" || exit 1
@@ -20,10 +20,12 @@ SIGNATURE="$DOCUMENT.p7s"
 TOKEN="$WORK_DIR/token.der"
 IMPRINT=""
 FAILED_STEPS=()
+LEDGER_PID=""
+TSA_PID=""
 
 cleanup() {
     local pid
-    for pid in "${TSA_PID:-}" "${LEDGER_PID:-}"; do
+    for pid in "$TSA_PID" "$LEDGER_PID"; do
         if [[ -n "$pid" ]]; then
             kill "$pid" 2>/dev/null || true
             wait "$pid" 2>/dev/null || true
@@ -47,7 +49,23 @@ check() {
     else
         printf '\033[31m[FAIL]\033[0m %s\n' "$label" >&2
         FAILED_STEPS+=("$label")
+        return 1
     fi
+}
+
+finish() {
+    heading "Summary"
+    if (( ${#FAILED_STEPS[@]} )); then
+        printf 'Failed checks: %d\n' "${#FAILED_STEPS[@]}"
+        printf '  - %s\n' "${FAILED_STEPS[@]}"
+        exit 1
+    fi
+    echo "All checks passed."
+    exit 0
+}
+
+require_setup() {
+    check "$@" || finish
 }
 
 # Run inline checks with the same module search path as the CLI tools.
@@ -76,26 +94,41 @@ if ExtendedKeyUsageOID.CLIENT_AUTH not in client.value:
 PYTHON
 }
 
-wait_for_services() {
-    project_python <<'PYTHON'
-import time
+services_running() {
+    if ! kill -0 "$LEDGER_PID" 2>/dev/null; then
+        echo "Ledger failed to start on port $SIGBLOCK_LEDGER_PORT." >&2
+        return 1
+    fi
+    if ! kill -0 "$TSA_PID" 2>/dev/null; then
+        echo "TSA failed to start on port $SIGBLOCK_TSA_PORT." >&2
+        return 1
+    fi
+}
 
+wait_for_services() {
+    local deadline=$((SECONDS + 15))
+    # Each server prints its URL only after binding. Do not probe a different
+    # process that was already listening on one of the test ports.
+    until [[ -s "$WORK_DIR/ledger.log" && -s "$WORK_DIR/tsa.log" ]] &&
+          grep -Fq "[ledger] https://localhost:$SIGBLOCK_LEDGER_PORT " "$WORK_DIR/ledger.log" &&
+          grep -Fq "[tsa] https://localhost:$SIGBLOCK_TSA_PORT/tsr " "$WORK_DIR/tsa.log"; do
+        services_running || return 1
+        if (( SECONDS >= deadline )); then
+            echo "Timed out waiting for the Ledger and TSA to start." >&2
+            return 1
+        fi
+        sleep 0.1
+    done
+
+    project_python <<'PYTHON'
 import requests
 
 from common import LEDGER_URL, PKI_DIR, TSA_URL
 
 ca = str(PKI_DIR / "ca.pem")
-deadline = time.monotonic() + 15
-while True:
-    try:
-        requests.get(f"{LEDGER_URL}/chain", verify=ca, timeout=1).raise_for_status()
-        # The TSA responds to an empty request without issuing a timestamp.
-        requests.post(TSA_URL, verify=ca, timeout=1).raise_for_status()
-        break
-    except requests.ConnectionError as error:
-        if time.monotonic() >= deadline:
-            raise SystemExit(f"Services not ready: {error}")
-        time.sleep(0.2)
+requests.get(f"{LEDGER_URL}/chain", verify=ca, timeout=5).raise_for_status()
+# The TSA responds to an empty request without issuing a timestamp.
+requests.post(TSA_URL, verify=ca, timeout=5).raise_for_status()
 PYTHON
 }
 
@@ -105,7 +138,7 @@ start_services() {
     "$PYTHON" sigblock/tsa.py >"$WORK_DIR/tsa.log" 2>&1 &
     TSA_PID=$!
 
-    if ! wait_for_services || ! kill -0 "$LEDGER_PID" "$TSA_PID" 2>/dev/null; then
+    if ! wait_for_services || ! services_running; then
         cat "$WORK_DIR/ledger.log" "$WORK_DIR/tsa.log" >&2
         return 1
     fi
@@ -233,19 +266,19 @@ check_did_extension() {
 }
 
 heading "1. Check tools and dependencies"
-check "Python" "$PYTHON" --version
-check "OpenSSL" openssl version
-check "Python packages" "$PYTHON" -c 'import asn1crypto, cryptography, requests'
+require_setup "Python" "$PYTHON" --version
+require_setup "OpenSSL" openssl version
+require_setup "Python packages" "$PYTHON" -c 'import asn1crypto, cryptography, requests'
 
 heading "2. Create the test PKI"
-check "Generate test certificates" "$PYTHON" sigblock/pki.py --force
-check "Certificate files and TSA key usages" check_certificates
+require_setup "Generate test certificates" "$PYTHON" sigblock/pki.py --force
+require_setup "Certificate files and TSA key usages" check_certificates
 
 heading "3. Run unit and integration tests"
 check "Python test suite" "$PYTHON" -m unittest discover -s tests -v
 
 heading "4. Start isolated HTTPS services"
-check "Ledger on $SIGBLOCK_LEDGER_PORT and TSA on $SIGBLOCK_TSA_PORT" start_services
+require_setup "Ledger on $SIGBLOCK_LEDGER_PORT and TSA on $SIGBLOCK_TSA_PORT" start_services
 
 heading "5. Sign and verify a document"
 printf 'Sample contract\n' >"$DOCUMENT"
@@ -268,10 +301,4 @@ check "DID extension" check_did_extension
 check "Timestamp signature" openssl ts -verify -in "$TOKEN" -token_in \
     -digest "$IMPRINT" -CAfile "$CA_CERT"
 
-heading "Summary"
-if (( ${#FAILED_STEPS[@]} )); then
-    printf '%d checks failed:\n' "${#FAILED_STEPS[@]}"
-    printf '  - %s\n' "${FAILED_STEPS[@]}"
-    exit 1
-fi
-echo "All checks passed."
+finish
