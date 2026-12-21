@@ -85,7 +85,7 @@ def post_request(req: tsp.TimeStampReq, tsa_url: str, ca_pem=PKI_DIR / "ca.pem",
     except requests.RequestException as e:
         raise TsaRefused(f"TSA {tsa_url} unreachable or not authenticated ({type(e).__name__})")
     if r.status_code != 200:
-        raise TsaRefused(f"TSA {tsa_url} respondeu HTTP {r.status_code}")
+        raise TsaRefused(f"TSA {tsa_url} returned HTTP {r.status_code}")
     try:
         resp = cmsutil.TimeStampResp.load(r.content)
         status = resp["status"]["status"].native

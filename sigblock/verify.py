@@ -33,12 +33,19 @@ class Report:
         self.quiet = quiet
         self.items = []  # (step, status, message)
 
-    def step(self, n, ok, msg, fatal=True):
+    def step(self, n, ok, msg, fatal=True, *, failure=None):
         state = "OK" if ok else ("FAIL" if fatal else "WARN")
+        if not ok and failure is not None:
+            msg = failure
         self.items.append((n, state, msg))
         if not self.quiet:
             print(f"[{n}] {state:<5} {msg}")
         return ok
+
+    def compare(self, n, label, expected, received):
+        if received == expected:
+            return self.step(n, True, f"{label} matches ({expected})")
+        return self.step(n, False, f"{label} mismatch: expected {expected!r}, received {received!r}")
 
     def note(self, text):
         if not self.quiet:
@@ -142,18 +149,21 @@ def _verify(rep, data, p7s, resolvers, tolerance, pki_dir):
                 token_err, gen = f"token contains an unknown critical extension: {', '.join(unknown)}", None
 
     # Step 1: Verify the original signature and signer certificate at the timestamp, if available.
+    name = signer.subject.native["common_name"]
     try:
-        cmsutil.verify_signer_info(si, signer, data, "data"); ok = True
+        cmsutil.verify_signer_info(si, signer, data, "data")
     except Exception as e:
-        ok = False; rep.note(str(e) or type(e).__name__)
-    rep.step(1, ok, f"CMS signature check (signer: {signer.subject.native['common_name']})")
+        rep.step(1, False, f"CMS signature check failed for {name}: {str(e) or type(e).__name__}")
+    else:
+        rep.step(1, True, f"CMS signature check passed for {name}")
     when = gen or dt.datetime.now(dt.timezone.utc)
+    at = f"{_iso(when)} ({'genTime' if gen else 'current time: no usable timestamp'})"
     try:
-        cmsutil.check_cert(ca, signer, when, ExtendedKeyUsageOID.EMAIL_PROTECTION); ok = True
+        cmsutil.check_cert(ca, signer, when, ExtendedKeyUsageOID.EMAIL_PROTECTION)
     except Exception as e:
-        ok = False; rep.note(str(e) or type(e).__name__)
-    rep.step(1, ok, f"Signer certificate issued by the CA and valid at {_iso(when)}"
-                    + (" (genTime)" if gen else " (current time: no timestamp)"))
+        rep.step(1, False, f"Signer certificate check failed at {at}: {str(e) or type(e).__name__}")
+    else:
+        rep.step(1, True, f"Signer certificate issued by the CA and valid at {at}")
     if token_err:
         rep.step(2, False, token_err); raise Stop
 
@@ -163,7 +173,9 @@ def _verify(rep, data, p7s, resolvers, tolerance, pki_dir):
     except KeyError:
         rep.step(2, False, f"unsupported imprint hash algorithm: {alg}"); raise Stop
     rep.step(2, True, f"Recomputed the {alg} digest of the signature value")
-    rep.step(3, recomputed == mi["hashed_message"].native, "Token message imprint matches the recomputed digest")
+    rep.step(3, recomputed == mi["hashed_message"].native,
+             "Token message imprint matches the recomputed digest",
+             failure="Token message imprint does not match the recomputed digest")
 
     # Step 4: Verify the TSA signature. By design, failure only triggers a warning.
     try:
@@ -171,21 +183,21 @@ def _verify(rep, data, p7s, resolvers, tolerance, pki_dir):
         cmsutil.check_cert(ca, tsa_cert, gen, ExtendedKeyUsageOID.TIME_STAMPING)
         if tst["tsa"].native is not None and tst["tsa"].chosen.native != tsa_cert.subject.native:
             raise ValueError("TSTInfo tsa field does not match the TSA certificate")
-        ok = True
     except Exception as e:
-        ok = False; rep.note(str(e) or type(e).__name__)
-    rep.step(4, ok, f"TSA signature, ESSCertIDv2 and CA-issued certificate ({tsa_cn})", fatal=False)
-    if not ok:
+        rep.step(4, False, f"TSA signature or certificate check failed for {tsa_cn}: "
+                           f"{str(e) or type(e).__name__}", fatal=False)
         rep.note("Step 4 is advisory. Timestamp validation relies on ledger evidence (steps 6–8).")
+    else:
+        rep.step(4, True, f"TSA signature and certificate checks passed for {tsa_cn}")
 
     # Step 5: Extract the DID and resolve its ledger.
     did = cmsutil.utf8_extension(tst["extensions"], OID_EXT_DID_EVIDENCE)
     try:
-        base, ident = parse_did(did or "", resolvers); ok = did is not None
+        base, ident = parse_did(did or "", resolvers)
     except ValueError as e:
-        ok = False; rep.note(str(e))
-    if not rep.step(5, ok, f"DID in token extension: {did}"):
+        rep.step(5, False, f"Invalid token DID: {e}" if did else "Timestamp token has no evidence DID")
         raise Stop
+    rep.step(5, True, f"Found a ledger resolver for {did}")
 
     # Step 6: Fetch the DID document over HTTPS using the trusted CA.
     try:
@@ -193,7 +205,8 @@ def _verify(rep, data, p7s, resolvers, tolerance, pki_dir):
         status = r.status_code
     except requests.RequestException as e:
         rep.step(6, False, f"ledger {base} unreachable or not authenticated ({type(e).__name__})"); raise Stop
-    if not rep.step(6, status == 200, f"DID document from {base} (HTTP {status})"):
+    if not rep.step(6, status == 200, f"Ledger {base} returned HTTP 200 for the DID request",
+                    failure=f"Could not retrieve the DID document from {base} (HTTP {status})"):
         raise Stop
     try:
         rec, doc, registrant, policy, reg, tol = _read_evidence(r, tolerance)
@@ -203,26 +216,39 @@ def _verify(rep, data, p7s, resolvers, tolerance, pki_dir):
     # Step 7: Compare the evidence with the token and check the time limits.
     gen_s = _iso(gen)
     endpoints = [s.get("serviceEndpoint") for s in doc.get("service") or [] if isinstance(s, dict)]
-    rep.step(7, doc.get("id") == did, "Document ID matches the token DID")
+    rep.compare(7, "Document ID", did, doc.get("id"))
     rep.step(7, doc.get("type") == EVIDENCE_TYPE and doc.get("target") == EVIDENCE_TARGET,
-             f"Evidence type and imprint target ({doc.get('target')})")
-    rep.step(7, base in endpoints, "Evidence identifies the ledger that served it")
-    rep.step(7, doc.get("tsa") == tsa_cn and doc.get("tsaCertificateSha256") == hashlib.sha256(tsa_cert.dump()).hexdigest(),
-             f"TSA name and certificate hash match ({doc.get('tsa')})")
-    rep.step(7, registrant.get("cn") == tsa_cn, f"Evidence registered by the mTLS-authenticated TSA ({registrant.get('cn')})")
-    rep.step(7, policy.get("tsaPolicy") == tst["policy"].dotted, f"TSA policy matches ({tst['policy'].dotted})")
-    rep.step(7, doc.get("serialNumber") == tst["serial_number"].native, "Timestamp serial number matches")
-    rep.step(7, doc.get("signatureDate") == gen_s, f"Generation time matches ({gen_s})")
-    rep.step(7, doc.get("documentHash") == mi["hashed_message"].native.hex() and doc.get("hashAlgorithm") == alg,
-             "Message imprint matches")
+             f"Evidence type and imprint target match ({EVIDENCE_TYPE}, {EVIDENCE_TARGET})",
+             failure=f"Evidence type or imprint target mismatch: expected {EVIDENCE_TYPE}, {EVIDENCE_TARGET}; "
+                     f"received {doc.get('type')!r}, {doc.get('target')!r}")
+    rep.step(7, base in endpoints, "Evidence identifies the ledger that served it",
+             failure=f"Evidence does not list {base} as a service endpoint")
+    name_matches = doc.get("tsa") == tsa_cn
+    rep.step(7, name_matches and doc.get("tsaCertificateSha256") == hashlib.sha256(tsa_cert.dump()).hexdigest(),
+             f"TSA name and certificate hash match ({tsa_cn})",
+             failure="TSA certificate hash does not match the token certificate" if name_matches else
+                     f"TSA name mismatch: expected {tsa_cn!r}, received {doc.get('tsa')!r}")
+    rep.compare(7, "mTLS registrant name", tsa_cn, registrant.get("cn"))
+    rep.compare(7, "TSA policy", tst["policy"].dotted, policy.get("tsaPolicy"))
+    rep.compare(7, "Timestamp serial number", tst["serial_number"].native, doc.get("serialNumber"))
+    rep.compare(7, "Generation time", gen_s, doc.get("signatureDate"))
+    algorithm_matches = doc.get("hashAlgorithm") == alg
+    rep.step(7, doc.get("documentHash") == mi["hashed_message"].native.hex() and algorithm_matches,
+             "Ledger message imprint matches the token",
+             failure="Ledger message imprint does not match the token" if algorithm_matches else
+                     f"Imprint algorithm mismatch: expected {alg!r}, received {doc.get('hashAlgorithm')!r}")
     delta = (reg - gen).total_seconds()
-    rep.step(7, 0 <= delta <= tol, f"Ledger registration: {delta:+.0f}s from genTime (allowed: 0 to {tol}s)")
+    ok = 0 <= delta <= tol
+    rep.step(7, ok, f"Ledger registration: {delta:+.0f}s from genTime is "
+                    f"{'within' if ok else 'outside'} the allowed range (0 to {tol}s)")
     st = signed.get("signing_time")
     if st is None:
         rep.step(7, False, "Missing signingTime: cannot verify the claimed signing time", fatal=False)
     else:
         d = (gen - st).total_seconds()
-        rep.step(7, -2 <= d <= tolerance, f"Claimed signingTime ({_iso(st)}) {d:+.0f}s before genTime (tolerance: {tolerance}s)")
+        ok = -2 <= d <= tolerance
+        rep.step(7, ok, f"Claimed signingTime ({_iso(st)}) is {'within' if ok else 'outside'} the allowed range "
+                        f"(genTime - signingTime: {d:+.0f}s, allowed: -2 to {tolerance}s)")
 
     # Step 8: Check ledger integrity (optional in the assignment).
     try:
@@ -232,15 +258,22 @@ def _verify(rep, data, p7s, resolvers, tolerance, pki_dir):
     # Apply the same hash, link and timestamp checks as the ledger at startup.
     ok = check_chain(chain)
     n = len(chain) if isinstance(chain, list) else 0
-    rep.step(8, ok, f"Ledger integrity (blocks: {n}, linked hashes and nondecreasing timestamps)")
+    rep.step(8, ok, f"Ledger integrity checks passed (blocks: {n})",
+             failure="Ledger integrity check failed: invalid chain structure, block index, hash or timestamp")
     # Match the block against all fields used in steps 6 and 7, including the DID
     # and the registration time that anchors the allowed time window.
     i = rec.get("blockIndex")
     blk = chain[i] if ok and isinstance(i, int) and not isinstance(i, bool) and 0 <= i < n else None
-    rep.step(8, blk is not None and blk["hash"] == rec.get("blockHash") and blk.get("id") == ident
-             and blk["document"] == doc and blk.get("registrant") == rec.get("registrant")
-             and blk["timestamp"] == rec["registrationDate"],
-             f"Block {i} matches the evidence (DID, document, registrant and registration time)")
+    if not ok:
+        rep.step(8, False, "Cannot confirm the evidence against an invalid ledger chain")
+    elif blk is None:
+        rep.step(8, False, f"Invalid evidence block index: {i!r} (chain length: {n})")
+    else:
+        rep.step(8, blk["hash"] == rec.get("blockHash") and blk.get("id") == ident
+                 and blk["document"] == doc and blk.get("registrant") == rec.get("registrant")
+                 and blk["timestamp"] == rec["registrationDate"],
+                 f"Block {i} matches the evidence",
+                 failure=f"Block {i} does not match the evidence")
 
 
 def main():
