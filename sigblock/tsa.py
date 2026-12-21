@@ -2,8 +2,8 @@
 Issue RFC 3161-style timestamps that reference ledger evidence by DID.
 
 Decode the DER request, choose genTime and a serial number, then register
-the evidence over mTLS. The ledger must issue the DID before the TSA signs
-TSTInfo because the signed content includes the DID extension.
+the evidence over mTLS. Check the ledger's registration time before signing
+TSTInfo with the returned DID.
 
 Dependencies: asn1crypto for ASN.1, cryptography for RSA via cmsutil and
 requests for the ledger HTTPS client.
@@ -21,6 +21,7 @@ from asn1crypto import cms, core, tsp, x509 as ax509
 import cmsutil
 from common import (DID_METHOD, EVIDENCE_TARGET, EVIDENCE_TYPE, HASHES, LEDGER_URL, MAX_REGISTRATION_DELAY,
                     OID_EXT_DID_EVIDENCE, OID_EXT_DID_METHOD, OID_TSA_POLICY, PKI_DIR, TSA_PATH, TSA_PORT)
+from ledger import parse_time
 
 KNOWN_REQUEST_EXTENSIONS = {OID_EXT_DID_METHOD}
 
@@ -69,6 +70,12 @@ class Tsa:
                          "serviceEndpoint": self.ledger_url}],
         }
 
+    def _reject_registration(self, nonce, reason: str) -> bytes:
+        # The ledger may already have stored the evidence, but no token was issued.
+        with self.lock:
+            self.nonces.discard(nonce)
+        return reject(reason, "system_failure")
+
     def handle(self, body: bytes) -> bytes:
         try:
             req = tsp.TimeStampReq.load(body); req.native
@@ -107,12 +114,19 @@ class Tsa:
         try:
             r = requests.post(f"{self.ledger_url}/did", json=evidence, verify=self.ca, cert=self.client, timeout=10)
             r.raise_for_status()
-            did = r.json()["did"]
-        except (requests.RequestException, ValueError, KeyError) as e:
-            with self.lock:
-                self.nonces.discard(nonce)  # Allow a retry after a failed registration.
+        except requests.RequestException as e:
             print(f"[tsa] ledger registration failed: {e}", flush=True)
-            return reject("could not register evidence in the ledger", "system_failure")
+            return self._reject_registration(nonce, "could not register evidence in the ledger")
+
+        try:
+            registration = r.json()
+            did = registration["did"]
+            registered = parse_time(registration["registered"])
+        except (ValueError, KeyError, TypeError):
+            return self._reject_registration(nonce, "invalid ledger registration response")
+        delay = (registered - gen).total_seconds()
+        if not 0 <= delay <= MAX_REGISTRATION_DELAY:
+            return self._reject_registration(nonce, "ledger registration time outside the allowed window")
 
         tst = tsp.TSTInfo({
             "version": "v1", "policy": OID_TSA_POLICY, "message_imprint": mi,
